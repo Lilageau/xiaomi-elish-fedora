@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# =============================================================================
+# build-kernel.sh — Fedora 版内核构建（xiaomi-elish / SM8250）
+#
+# 复用原项目 Magma-71453/xiaomi-mipad5pro-archlinuxarm 的 pmOS 内核源码、
+# 7 个补丁和基础 config，仅替换 fragments（btrfs builtin + 蓝牙补全 + THP），
+# 跳过 Arch 专属的 headers 导出和 pacman 打包。
+#
+# 产物: output/kernel/{Image, Image.gz, dtbs/qcom/*.dtb, modules.tar.zst, config-fedora, SHA256SUMS}
+# 用法: bash build-kernel.sh    （环境变量可覆盖 JOBS / REPO_DIR 等）
+# =============================================================================
+set -euo pipefail
+
+STAGE="init"
+trap 'rc=$?; echo "[build-kernel-fedora] FAILED stage=${STAGE} rc=${rc}" >&2' ERR
+
+# 可选：原项目路径。仅用于复用其已预热的下载缓存（内核源码 tarball），
+# 加速重复构建；不设置时本项目独立下载，无任何硬编码依赖。
+REPO_DIR="${REPO_DIR:-}"
+FEDORA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+KERNEL_TAG="${KERNEL_TAG:-sm8250-7.2.0_git20261010}"
+KERNEL_SRC_NAME="linux-$KERNEL_TAG"
+SRC_URL="${SRC_URL:-https://gitlab.postmarketos.org/soc/qualcomm-sm8250/linux/-/archive/${KERNEL_TAG}/${KERNEL_SRC_NAME}.tar.gz}"
+KERNEL_SHA512="${KERNEL_SHA512:-05df1589411d2817fecc403402f1dea2c405c5de102bf92e23089e430fc2c623702bd778fbea5b87f70ea02e9eff7f02a7de292f895d47ff40ae88dafdfbab58}"
+
+# 内核 base config + 补丁已 vendor 进本项目（见 vendor/kernel/），不再依赖原项目。
+CFG_IN="$FEDORA_DIR/vendor/kernel/config-postmarketos-qcom-sm8250.aarch64"
+FRAG_DIR="$FEDORA_DIR/fragments"
+PATCH_DIR="$FEDORA_DIR/vendor/kernel/patches"
+
+BUILD_DIR="$FEDORA_DIR/.build"
+DL_DIR="$BUILD_DIR/dl"                # 本项目的下载缓存
+SRC_DIR="$BUILD_DIR/src/$KERNEL_SRC_NAME"
+OBJ_DIR="$BUILD_DIR/obj"
+MODROOT="$BUILD_DIR/modinstall"
+OUT_DIR="$FEDORA_DIR/output/kernel"
+LOG_FILE="$BUILD_DIR/build.log"
+
+JOBS="${JOBS:-4}"
+ARCH=arm64
+TARBALL="$DL_DIR/$KERNEL_SRC_NAME.tar.gz"
+
+log()  { printf '[build-kernel-fedora] %s\n' "$*"; }
+die()  { printf '[build-kernel-fedora] ERROR: %s\n' "$*" >&2; exit 1; }
+stage(){ STAGE="$1"; log "==== stage: $1 ===="; }
+
+prepare_tools() {
+  stage tools
+  for t in bc clang ld.lld llvm-ar llvm-nm llvm-objcopy pahole flex bison make python3 perl dtc; do
+    command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"
+  done
+  log "toolchain ok (clang $(clang --version | head -1))"
+}
+
+verify_tarball() { [ -f "$1" ] && [ "$(sha512sum "$1" | cut -d' ' -f1)" = "$KERNEL_SHA512" ]; }
+
+fetch_source() {
+  stage fetch
+  mkdir -p "$DL_DIR"
+  if [ -f "$SRC_DIR/Makefile" ]; then log "source cached: $SRC_DIR"; return 0; fi
+  if ! verify_tarball "$TARBALL"; then
+    # 优先复用原项目缓存（若设置了 REPO_DIR 且 tarball 完整），否则独立下载。
+    local shared="$REPO_DIR/.build/dl/$KERNEL_SRC_NAME.tar.gz"
+    if [ -n "$REPO_DIR" ] && verify_tarball "$shared"; then
+      log "复用原项目内核源码缓存: $shared"
+      cp -f "$shared" "$TARBALL"
+    else
+      log "download $SRC_URL"
+      curl -fL --retry 3 --retry-delay 5 -C - -o "$TARBALL" "$SRC_URL" || die "download failed"
+      verify_tarball "$TARBALL" || die "sha512 mismatch for $TARBALL"
+    fi
+  fi
+  log "tarball ok: $(stat -c%s "$TARBALL") bytes"
+}
+
+extract_source() {
+  stage extract
+  if [ -f "$SRC_DIR/Makefile" ]; then log "source cached: $SRC_DIR"; return 0; fi
+  mkdir -p "$(dirname "$SRC_DIR")"
+  tar -xzf "$TARBALL" -C "$(dirname "$SRC_DIR")" --no-same-owner || die "extract failed"
+  [ -f "$SRC_DIR/Makefile" ] || die "unexpected archive layout under $(dirname "$SRC_DIR")"
+}
+
+apply_patches() {
+  stage patches
+  local files=("$PATCH_DIR"/*.patch) p applied=0 skipped=0
+  for p in "${files[@]}"; do
+    if patch -p1 -d "$SRC_DIR" --forward --dry-run --reverse --fuzz=0 --silent <"$p" >/dev/null 2>&1; then
+      skipped=$((skipped+1)); continue
+    fi
+    log "apply: $(basename "$p")"
+    patch -p1 -d "$SRC_DIR" --forward --batch --fuzz=0 --silent <"$p" || die "patch failed: $p"
+    applied=$((applied+1))
+  done
+  log "patches: applied=$applied already-present=$skipped"
+  # 音频补丁关键验证：TERTIARY_TDM_RX_0 必须有且仅有一个 codec loop，
+  # 且包含 RX-slot channel map 与 CS35L41 component sysclk，否则扬声器静音。
+  awk '
+    /case TERTIARY_TDM_RX_0:/ { inside = 1; next }
+    inside && /^\tcase [A-Z]/ { inside = 0 }
+    inside && /for_each_rtd_codec_dais\(rtd/ { loops++ }
+    inside && /snd_soc_dai_set_channel_map\(codec_dai/ { cmap = 1 }
+    inside && /snd_soc_component_set_sysclk\(codec_dai->component/ { clk = 1 }
+    END { exit((loops == 1 && cmap && clk) ? 0 : 1) }
+  ' "$SRC_DIR/sound/soc/qcom/sm8250.c" || die "TERTIARY_TDM_RX_0 校验失败（音频补丁错位或缺失）"
+  grep -q '^static int right_slot = 2;$' "$SRC_DIR/sound/soc/qcom/sm8250.c" || die "right_slot 默认值不是 2"
+  log "audio patch placement verified (right_slot=2)"
+}
+
+configure() {
+  stage configure
+  mkdir -p "$OBJ_DIR"
+  local frags=()
+  shopt -s nullglob; frags=("$FRAG_DIR"/*.config); shopt -u nullglob
+  log "merge fragments: ${frags[*]}"
+  ( cd "$OBJ_DIR" && KCONFIG_CONFIG="$OBJ_DIR/.config" \
+      "$SRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$OBJ_DIR" \
+      "$CFG_IN" "${frags[@]}" ) >"$BUILD_DIR/config-merge.log" 2>&1 || die "merge_config failed"
+  make -C "$SRC_DIR" O="$OBJ_DIR" ARCH="$ARCH" LLVM=1 olddefconfig >"$BUILD_DIR/config.log" 2>&1 || die "olddefconfig failed"
+  [ -f "$OBJ_DIR/.config" ] || die "olddefconfig produced no .config"
+  grep -qx 'CONFIG_BTRFS_FS=y' "$OBJ_DIR/.config" || die "CONFIG_BTRFS_FS 不是 =y（btrfs 必须内置）"
+  log "config ready: $(grep -c '=y$' "$OBJ_DIR/.config") =y symbols, BTRFS=y, EFI_STUB=$(grep -c '^CONFIG_EFI_STUB=y$' "$OBJ_DIR/.config")"
+}
+
+build_kernel() {
+  stage build
+  local t0 rc
+  t0=$(date +%s)
+  set +e
+  make -C "$SRC_DIR" O="$OBJ_DIR" ARCH="$ARCH" LLVM=1 -j"$JOBS" Image.gz dtbs modules >"$LOG_FILE" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || die "make failed rc=$rc after $(( $(date +%s) - t0 ))s; see $LOG_FILE"
+  log "build ok in $(( $(date +%s) - t0 ))s"
+}
+
+install_modules() {
+  stage modules
+  local KREL
+  KREL="$(make -s -C "$SRC_DIR" O="$OBJ_DIR" ARCH="$ARCH" LLVM=1 kernelrelease)"
+  [ -n "$KREL" ] || die "kernelrelease empty"
+  rm -rf "$MODROOT"; mkdir -p "$MODROOT"
+  make -C "$SRC_DIR" O="$OBJ_DIR" ARCH="$ARCH" LLVM=1 INSTALL_MOD_PATH="$MODROOT" INSTALL_MOD_STRIP=1 modules_install >>"$LOG_FILE" 2>&1 || die "modules_install failed"
+  mkdir -p "$OUT_DIR"
+  tar -C "$MODROOT" --zstd --owner=0 --group=0 -cf "$OUT_DIR/modules.tar.zst" lib/modules || die "modules tar failed"
+  log "modules: kernelrelease=$KREL -> $(stat -c%s "$OUT_DIR/modules.tar.zst") bytes"
+}
+
+collect() {
+  stage collect
+  mkdir -p "$OUT_DIR/dtbs/qcom"
+  install -m0644 "$OBJ_DIR/arch/arm64/boot/Image.gz"  "$OUT_DIR/Image.gz"
+  install -m0644 "$OBJ_DIR/arch/arm64/boot/Image"     "$OUT_DIR/Image"
+  install -m0644 "$OBJ_DIR/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-csot.dtb" "$OUT_DIR/dtbs/qcom/"
+  install -m0644 "$OBJ_DIR/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-boe.dtb"  "$OUT_DIR/dtbs/qcom/"
+  install -m0644 "$OBJ_DIR/.config" "$OUT_DIR/config-fedora"
+  ( cd "$OUT_DIR" && sha256sum Image Image.gz dtbs/qcom/sm8250-xiaomi-elish-csot.dtb dtbs/qcom/sm8250-xiaomi-elish-boe.dtb modules.tar.zst > SHA256SUMS )
+  log "collect done: Image $(stat -c%s "$OUT_DIR/Image") bytes, dtb csot $(stat -c%s "$OUT_DIR/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb") bytes"
+}
+
+main() {
+  prepare_tools
+  fetch_source
+  extract_source
+  apply_patches
+  configure
+  build_kernel
+  install_modules
+  collect
+  stage done
+  log "OUT_DIR $OUT_DIR"
+}
+
+main "$@"

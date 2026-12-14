@@ -1,54 +1,26 @@
-# ---- 只跟踪源码 / 脚本 / 配置 / 补丁 / 文档，绝不跟踪二进制产物 ----
+# 构建产物（刷机镜像，体积大，不进 git）
+/output/
 
-# 构建产物出口（build-*.sh 会重新创建）
-output/
+# 随发布包分发的第三方二进制工具（fastboot/adb/parted，不进 git）
+/tools/
 
-# 镜像与打包产物
-*.img
-*.img.gz
-*.img.xz
-*.img.zst
-*.apk
-*.tar
-*.tar.*
-*.zip
-*.deb
-*.pkg.tar.*
-boot.img
-Image
-Image.gz
-*.dtb
-*.dtbo
-*.ko
-*.zst
+# 构建缓存与中间产物（下载缓存、内核编译输出、rootfs 构建树）
+/.build/
 
-# 编译中间物与本地构建树
-abuild/
-.src/
-pkg/
-src/
-.output/
-.build/
-chroot/
-pmbootstrap-work/
-*.o
-*.a
-*.so
-
-# 本机调试残留
-/local/
-*.core
-.askpass.sh
-.rsh
-perf/schedplace/schedplace
-perf/schedplace/tests/fake_sp
-
-# 编辑器与系统垃圾
-*.swp
-*.orig
-*.rej
-*~
+# 系统文件
 .DS_Store
+Thumbs.db
+
+# 编辑器 / IDE
+*.swp
+*~
+.idea/
+.vscode/
+*.sublime-*
+
+# Python
 __pycache__/
 *.pyc
 
+# 日志
+*.log

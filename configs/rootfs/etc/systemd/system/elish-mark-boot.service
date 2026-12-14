@@ -1,0 +1,20 @@
+# elish-mark-boot.service
+# 开机标记当前 A/B slot 启动成功，清零 ABL 的 retry counter，
+# 防止「切到 Linux 后启动几次被 bootloader 误判失败、自动切回 Android」。
+#
+# 排查问题时可用以下命令关闭（不损失任何诊断能力）：
+#   systemctl disable elish-mark-boot.service
+#   systemctl mask    elish-mark-boot.service
+
+[Unit]
+Description=Mark boot slot successful for xiaomi-elish (reset ABL retry counter)
+After=local-fs.target systemd-remount-fs.service
+ConditionPathExists=/usr/local/bin/qbootctl
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/qbootctl -m
+
+[Install]
+WantedBy=multi-user.target

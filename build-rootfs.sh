@@ -1,0 +1,651 @@
+#!/usr/bin/env bash
+# =============================================================================
+# build-rootfs.sh — 构建 xiaomi-elish 的 Fedora 45 rootfs 镜像
+#
+#   以 Fedora 45 Workstation (aarch64) raw 镜像为底，产出可刷入 `linux`
+#   分区（PARTLABEL=linux）的 btrfs rootfs.img。
+#
+#   关键定制（区别于原版 Fedora raw 镜像）：
+#     1. 文件系统：保留 btrfs，但打平子卷（root+var 合并），关闭透明压缩
+#     2. 移除 LibreOffice 及其全部组件（libreoffice* / autocorr-*）
+#     3. 加入 qbootctl（A/B slot 切换工具，装到 /usr/local/bin/qbootctl）
+#     4. 移除 Fedora 官方内核，改用自定义 7.2.0 内核模块
+#     5. fstab 挂载 PARTLABEL=linux + x-systemd.growfs 首启扩容
+#     6. 时区上海 / locale zh_CN.UTF-8 / hostname elish / 不预置用户
+#
+#   用法: bash build-rootfs.sh [--skip-download] [--out DIR]
+# =============================================================================
+set -euo pipefail
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+BUILD_ROOT="$REPO/.build"
+DL_DIR="$BUILD_ROOT/dl"
+TREE="$BUILD_ROOT/rootfs/tree"
+WORK="$BUILD_ROOT/rootfs"
+
+FEDORA_XZ_NAME="Fedora-Workstation-Disk-45-1.4.aarch64.raw.xz"
+FEDORA_XZ_URL="https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Workstation/aarch64/images/$FEDORA_XZ_NAME"
+FEDORA_RAW="$DL_DIR/${FEDORA_XZ_NAME%.xz}"           # 解压后的 raw
+ROOTFS_IMG_NAME="rootfs.img"
+ROOTFS_LABEL="linux"
+
+# 自定义内核模块来自本项目 build-kernel.sh；设备固件归档 + elish-* 服务已
+# vendor 进本项目（vendor/），不依赖原项目。SRC_REPO 仅作为可选缓存加速：
+# 复用原项目已下载的固件归档（elish-firmware-51e9ac8.tar.gz）。
+SRC_REPO="${SRC_REPO:-}"
+MODULES_TAR="$REPO/output/kernel/modules.tar.zst"
+FW_ARCHIVE="$DL_DIR/elish-firmware-51e9ac8.tar.gz"
+FW_ARCHIVE_URL="https://codeload.github.com/lujianhua/xiaomi-elish-firmware/tar.gz/51e9ac8cd91d88de43fb016530b9421a2713467a"
+FW_ARCHIVE_SHA="81461fdb0892528a988ba1aada06e8b91de1665ce764a22d08abd7c0ad6f77f8"
+FW_COMMIT_DIR="xiaomi-elish-firmware-51e9ac8cd91d88de43fb016530b9421a2713467a"
+GPU_FW_BASE="https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20260916/qcom"
+
+OUT_DIR="${OUT_DIR:-$REPO/output/rootfs}"
+SKIP_DOWNLOAD=0
+for arg in "$@"; do
+    case "$arg" in
+        --skip-download) SKIP_DOWNLOAD=1 ;;
+        --out) : ;;
+        *) : ;;
+    esac
+done
+
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+log()  { printf '[rootfs] %s\n' "$*"; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing tool: $1"; }
+
+# ---------------------------------------------------------------------------
+# 0. 前置检查
+# ---------------------------------------------------------------------------
+for t in xz losetup kpartx mount btrfs mkfs.btrfs qemu-aarch64-static chroot rsync; do
+    need "$t"
+done
+[ "$(id -u)" -eq 0 ] || die "需要 root 权限（loop 设备 / chroot）"
+
+# 沙箱 /dev 是 tmpfs，loop 设备节点可能在 hibernate/resume 后消失（内核
+# CONFIG_BLK_DEV_LOOP=y 已内置，只是缺 /dev/loopN 节点）。若 losetup 找不到
+# 空闲设备，按主设备号 7 重建节点，避免「cannot find an unused loop device」。
+if ! losetup -f >/dev/null 2>&1; then
+    log "重建 loop 设备节点 /dev/loop0..15"
+    for i in $(seq 0 15); do mknod "/dev/loop$i" b 7 "$i" 2>/dev/null; done
+    losetup -f >/dev/null 2>&1 || die "无法创建 loop 设备节点（/dev/loop*）"
+fi
+
+mkdir -p "$DL_DIR" "$TREE" "$OUT_DIR"
+
+# ---------------------------------------------------------------------------
+# 1. 下载 Fedora raw 镜像（断点续传）
+# ---------------------------------------------------------------------------
+if [ ! -f "$DL_DIR/$FEDORA_XZ_NAME" ]; then
+    [ "$SKIP_DOWNLOAD" -eq 1 ] && die "镜像未下载且指定了 --skip-download"
+    log "下载 $FEDORA_XZ_NAME"
+    curl -fL --retry 3 -C - -o "$DL_DIR/$FEDORA_XZ_NAME.part" "$FEDORA_XZ_URL"
+    mv "$DL_DIR/$FEDORA_XZ_NAME.part" "$DL_DIR/$FEDORA_XZ_NAME"
+fi
+log "Fedora 镜像: $(stat -c%s "$DL_DIR/$FEDORA_XZ_NAME") bytes"
+
+# ---------------------------------------------------------------------------
+# 2. 解压 raw.xz（幂等）
+# ---------------------------------------------------------------------------
+if [ ! -f "$FEDORA_RAW" ]; then
+    log "解压 raw.xz -> raw"
+    xz -dk "$DL_DIR/$FEDORA_XZ_NAME"
+fi
+log "raw 镜像: $(stat -c%s "$FEDORA_RAW") bytes"
+
+# ---------------------------------------------------------------------------
+# 3. 挂载 btrfs 根分区并提取子卷内容
+# ---------------------------------------------------------------------------
+cleanup_loop() {
+    set +e
+    # 卸载顺序：先卸载 chroot 内的绑定挂载（dev/pts dev sys proc），再卸载顶层树与镜像挂载点。
+    # 若 chroot 中途失败，这些挂载会残留，导致下次 rm -rf tree 报 Operation not permitted。
+    for m in "$TREE/dev/pts" "$TREE/dev" "$TREE/sys" "$TREE/proc" \
+             "$TREE" "$WORK/var" "$WORK/root-sub" "$WORK/mnt"; do
+        mountpoint -q "$m" 2>/dev/null && umount "$m" 2>/dev/null
+    done
+    [ -n "${LOOP:-}" ] && losetup -d "$LOOP" 2>/dev/null
+    set -e
+}
+trap cleanup_loop EXIT
+
+LOOP=$(losetup -f --show -P "$FEDORA_RAW")
+log "loop 设备: $LOOP"
+# 等内核识别分区
+for i in $(seq 1 20); do [ -e "${LOOP}p3" ] && break; sleep 0.5; done
+[ -e "${LOOP}p3" ] || die "未找到第 3 个分区（btrfs 根）: ${LOOP}p3"
+
+# 顶层挂载，列出子卷
+mkdir -p "$WORK/mnt"
+mount -o ro "${LOOP}p3" "$WORK/mnt"
+log "btrfs 子卷列表:"
+btrfs subvolume list "$WORK/mnt" || true
+
+# 提取 root 子卷（Fedora 默认子卷名 root）
+rm -rf "$TREE"; mkdir -p "$TREE"
+mkdir -p "$WORK/root-sub"
+mount -o ro,subvol=root "${LOOP}p3" "$WORK/root-sub" 2>/dev/null \
+    || mount -o ro,subvolid=5 "${LOOP}p3" "$WORK/root-sub"
+log "复制 root 子卷内容..."
+rsync -a --info=progress2 "$WORK/root-sub/" "$TREE/"
+umount "$WORK/root-sub"
+
+# 合并独立子卷（若 var 为独立子卷则并入 tree/var，避免丢失日志/包状态）
+if btrfs subvolume list "$WORK/mnt" | grep -q 'var'; then
+    mkdir -p "$WORK/var"
+    mount -o ro,subvol=var "${LOOP}p3" "$WORK/var" 2>/dev/null || true
+    if mountpoint -q "$WORK/var"; then
+        log "合并 var 子卷..."
+        rsync -a --info=progress2 "$WORK/var/" "$TREE/var/"
+        umount "$WORK/var"
+    fi
+fi
+umount "$WORK/mnt"
+
+# ---------------------------------------------------------------------------
+# 4. 注入防砖服务（qbootctl 二进制在 chroot 内编译安装，见 GUEST 段）
+# ---------------------------------------------------------------------------
+log "安装防砖服务 elish-mark-boot.service（开机 qbootctl -m，可 disable/mask）"
+install -D -m644 "$REPO/configs/rootfs/etc/systemd/system/elish-mark-boot.service" \
+    "$TREE/etc/systemd/system/elish-mark-boot.service"
+
+# ---------------------------------------------------------------------------
+# 4b. 注入自定义内核模块（modules.tar.zst -> lib/modules/<kver>）
+#     必须做：下方 chroot 会 dnf remove 官方内核；若无此步系统将零模块，
+#     WiFi/蓝牙/触控（均为 =m 模块）全部失效。
+# ---------------------------------------------------------------------------
+log "注入内核模块 modules.tar.zst -> lib/modules/"
+[ -f "$MODULES_TAR" ] || die "missing modules.tar.zst（先运行 build-kernel.sh）"
+# 注意：这里管道下游 head -1 会提前退出，令 tar 收到 SIGPIPE；在 set -o pipefail
+# 下整条管道的退出码非零，若不加 `|| true` 会触发 set -e 静默退出（无任何报错）。
+KREL=$(tar -tf "$MODULES_TAR" | sed -n 's|^lib/modules/\([^/]*\)/.*|\1|p' | head -1 || true)
+[ -n "$KREL" ] || die "无法从 modules.tar.zst 解析 kernelrelease"
+rm -rf "$TREE/lib/modules/$KREL"
+mkdir -p "$TREE/lib/modules"
+tar -C "$TREE" --zstd -xf "$MODULES_TAR" lib/modules
+log "内核模块: kernelrelease=$KREL，$(find "$TREE/lib/modules/$KREL" -name '*.ko*' | wc -l) 个 .ko"
+
+# modules.tar.zst 来自交叉编译的 modules_install，host 上无 depmod 时不会生成
+# modules.dep/modules.alias。这两个文件是 dracut 解析模块依赖、以及运行时
+# udev 按 MODALIAS 自动加载 WiFi/蓝牙/触控模块的前提，缺失会静默导致
+# initramfs 残缺 + 设备模块不加载。这里用 host 的 kmod（架构无关）补齐。
+command -v depmod >/dev/null 2>&1 || die "missing depmod（请先 apt-get install -y kmod）"
+depmod -b "$TREE" "$KREL" || die "depmod 生成 modules.dep 失败（kernelrelease=$KREL）"
+for m in modules.dep modules.alias modules.symbols modules.softdep; do
+    [ -s "$TREE/lib/modules/$KREL/$m" ] || die "depmod 未生成 $m（$TREE/lib/modules/$KREL/$m）"
+done
+log "modules.dep 已生成: $(wc -l < "$TREE/lib/modules/$KREL/modules.dep") 条依赖 / $(wc -l < "$TREE/lib/modules/$KREL/modules.alias") 条别名"
+
+# --- 修复 modules_install 遗留的两个问题 ---
+# 1) build/source 符号链接指向宿主编译目录（如 /workspace/.../.build/obj），真机悬空；
+#    模块已编译好，运行时加载不需要该链接，删除以免 modinfo/depmod 报错。
+# 2) modules_install 默认不安装 .config；复制编译产物 .config 到 /lib/modules/<kver>/config，
+#    供 dracut hostonly 检测与工具读取内核配置。
+rm -f "$TREE/lib/modules/$KREL/build" "$TREE/lib/modules/$KREL/source" 2>/dev/null || true
+KCONFIG_SRC="$REPO/.build/obj/.config"
+if [ -f "$KCONFIG_SRC" ]; then
+    install -m644 "$KCONFIG_SRC" "$TREE/lib/modules/$KREL/config"
+    log "内核 config 已安装: /lib/modules/$KREL/config"
+else
+    log "WARN: 未找到 $KCONFIG_SRC，跳过 config 安装（不影响首刷：btrfs/EFI stub 均内建 =y）"
+fi
+
+# ---------------------------------------------------------------------------
+# 4c. 注入设备固件树（novatek 触控 / cirrus 扬声器 DSP / sm8250 remoteproc /
+#     hexagonfs 传感器）+ GPU 固件（a650_gmu.bin / a650_sqe.fw）。
+#     缺失会静默破坏触摸/音频/传感器/视频解码，故 fail-closed 校验。
+# ---------------------------------------------------------------------------
+log "注入设备固件树"
+# 固件归档幂等就绪：优先复用本项目缓存；缺失时复用原项目缓存（可选加速），
+# 都没有则从 GitHub 下载，最终以 sha256 锁定。
+if [ ! -s "$FW_ARCHIVE" ] || [ "$(sha256sum "$FW_ARCHIVE" | cut -d' ' -f1)" != "$FW_ARCHIVE_SHA" ]; then
+    local_shared="$SRC_REPO/.build/dl/elish-firmware-51e9ac8.tar.gz"
+    if [ -n "$SRC_REPO" ] && [ -s "$local_shared" ] && \
+       [ "$(sha256sum "$local_shared" | cut -d' ' -f1)" = "$FW_ARCHIVE_SHA" ]; then
+        log "复用原项目固件归档缓存: $local_shared"
+        cp -f "$local_shared" "$FW_ARCHIVE"
+    else
+        log "下载固件归档: $FW_ARCHIVE_URL"
+        curl -fL --retry 3 --connect-timeout 15 --max-time 300 -o "$FW_ARCHIVE" "$FW_ARCHIVE_URL" \
+            || die "下载固件归档失败"
+    fi
+fi
+[ "$(sha256sum "$FW_ARCHIVE" | cut -d' ' -f1)" = "$FW_ARCHIVE_SHA" ] || die "固件归档 sha256 不匹配: $FW_ARCHIVE"
+FW_TMP=$(mktemp -d)
+tar -xzf "$FW_ARCHIVE" -C "$FW_TMP"
+FW_SRC="$FW_TMP/$FW_COMMIT_DIR"
+[ -d "$FW_SRC" ] || die "固件归档目录结构异常: $FW_SRC"
+
+install -d "$TREE/usr/lib/firmware/novatek" "$TREE/usr/lib/firmware/cirrus" \
+           "$TREE/usr/lib/firmware/qcom/sm8250/xiaomi/elish" \
+           "$TREE/usr/share/qcom/sm8250/Xiaomi/elish"
+cp -a "$FW_SRC/novatek/."   "$TREE/usr/lib/firmware/novatek/"
+cp -a "$FW_SRC/cirrus/."    "$TREE/usr/lib/firmware/cirrus/"
+cp -a "$FW_SRC/sm8250/."    "$TREE/usr/lib/firmware/qcom/sm8250/xiaomi/elish/"
+cp -a "$FW_SRC/hexagonfs/." "$TREE/usr/share/qcom/sm8250/Xiaomi/elish/"
+
+# GPU 固件（a650_gmu.bin / a650_sqe.fw）不在归档内，从 linux-firmware 单独下载
+install -d "$TREE/usr/lib/firmware/qcom"
+fetch_gpu_fw() { # $1=文件名 $2=sha256
+    local f="$1" want="$2" dest="$TREE/usr/lib/firmware/qcom/$1"
+    if [ -s "$dest" ] && [ "$(sha256sum "$dest" | cut -d' ' -f1)" = "$want" ]; then
+        log "GPU 固件已就绪: $f"; return 0
+    fi
+    log "下载 GPU 固件: $f"
+    curl -fL --retry 3 -o "$dest" "$GPU_FW_BASE/$f" || die "下载 $f 失败"
+    [ "$(sha256sum "$dest" | cut -d' ' -f1)" = "$want" ] || die "$f sha256 不匹配"
+}
+fetch_gpu_fw a650_gmu.bin df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c
+fetch_gpu_fw a650_sqe.fw c863ceac3a823af215205d7803776bfdc68098c2c2a5d2fd05b4aa77cd336b4b
+
+# fail-closed 校验（对齐原项目 build-rootfs.sh 的「缺固件必须失败」约定）
+for req in adsp.mbn cdsp.mbn slpi.mbn; do
+    [ -s "$TREE/usr/lib/firmware/qcom/sm8250/xiaomi/elish/$req" ] || die "缺 remoteproc 固件 $req"
+done
+compgen -G "$TREE/usr/lib/firmware/novatek/*" >/dev/null || die "缺触控固件 novatek/"
+compgen -G "$TREE/usr/lib/firmware/cirrus/*" >/dev/null  || die "缺扬声器 DSP 固件 cirrus/"
+[ -s "$TREE/usr/share/qcom/sm8250/Xiaomi/elish/socinfo/hw_platform" ] || die "hexagonfs 不完整（缺 socinfo/hw_platform）"
+log "固件树注入完成并校验通过"
+rm -rf "$FW_TMP"
+
+# ---------------------------------------------------------------------------
+# 4d. 注入 elish-* 设备服务与脚本（从原项目 configs/rootfs 复制，路径与 Fedora 一致）
+#     排除 Arch 专属（makepkg/mkinitcpio/pacman/locale-gen/initcpio）与
+#     build-rootfs 自生成的文件（fstab/hostname/locale.conf/resolv.conf），
+#     以及 home/（本方案不预置用户）。依赖编译（libssc/hexagonrpcd）见后续阶段。
+# ---------------------------------------------------------------------------
+log "注入 elish-* 设备服务与脚本"
+SRC_CFG="$REPO/vendor/rootfs"
+[ -d "$SRC_CFG" ] || die "找不到 vendor 目录: $SRC_CFG"
+rsync -a \
+    --exclude='etc/makepkg.conf' --exclude='etc/makepkg.conf.d/' \
+    --exclude='etc/mkinitcpio.conf.d/' --exclude='etc/mkinitcpio.d/' \
+    --exclude='etc/pacman.conf' --exclude='etc/locale.gen.wanted' \
+    --exclude='etc/fstab' --exclude='etc/hostname' --exclude='etc/hosts' \
+    --exclude='etc/locale.conf' --exclude='etc/resolv.conf' \
+    --exclude='etc/sudoers.d/10-wheel' --exclude='etc/chrony.conf' \
+    --exclude='usr/lib/initcpio/' --exclude='packages.list' \
+    --exclude='home/' \
+    "$SRC_CFG/" "$TREE/"
+log "设备服务复制完成"
+
+# ---------------------------------------------------------------------------
+# 4e. 准备本地包源码（libssc / iio-sensor-proxy / hexagonrpcd / qbootctl）
+#     传感器/自动旋转依赖 + A/B 防砖工具，Fedora 官方源无对应包（或需打
+#     elish 补丁），须在 chroot 内编译。源码在 host 下载并打补丁，再由
+#     GUEST 段编译安装。codeberg 对部分出口 IP 封禁，libssc 改用
+#     Debian/Ubuntu 的 orig tarball（sha256 与原项目 PKGBUILD 锁定值一致）。
+# ---------------------------------------------------------------------------
+log "准备本地包源码"
+LOCAL_SRC="$BUILD_ROOT/src"
+mkdir -p "$LOCAL_SRC" "$TREE/root/build"
+
+# libssc 0.4.4（error-propagation 补丁）
+LIBssc_TB="$LOCAL_SRC/libssc-0.4.4.orig.tar.gz"
+if [ ! -s "$LIBssc_TB" ]; then
+    curl -fL --retry 3 --connect-timeout 15 --max-time 180 -o "$LIBssc_TB" \
+        "https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/libssc/0.4.4-2/libssc_0.4.4.orig.tar.gz" \
+        || die "下载 libssc 源码失败"
+fi
+[ "$(sha256sum "$LIBssc_TB" | cut -d' ' -f1)" = "716d6bd6b34d2d753060c6b54c9a87e34fae75b724c763bf9ef487efa3621587" ] \
+    || die "libssc 源码 sha256 不匹配"
+
+# iio-sensor-proxy 3.9（claim-race 补丁）
+IIO_TB="$LOCAL_SRC/iio-sensor-proxy-3.9.tar.gz"
+if [ ! -s "$IIO_TB" ]; then
+    curl -fL --retry 3 --connect-timeout 15 --max-time 180 -o "$IIO_TB" \
+        "https://gitlab.freedesktop.org/hadess/iio-sensor-proxy/-/archive/3.9/iio-sensor-proxy-3.9.tar.gz" \
+        || die "下载 iio-sensor-proxy 源码失败"
+fi
+[ "$(sha256sum "$IIO_TB" | cut -d' ' -f1)" = "af5edd307dcfa52dc3a242d13b7cc756e90a71640caf332efbad960e21649ae4" ] \
+    || die "iio-sensor-proxy 源码 sha256 不匹配"
+
+# hexagonrpc（commit da7a3742）
+HEXAGON_SRC="$LOCAL_SRC/hexagonrpc"
+if [ ! -d "$HEXAGON_SRC/.git" ]; then
+    rm -rf "$HEXAGON_SRC"
+    git clone --quiet https://github.com/linux-msm/hexagonrpc.git "$HEXAGON_SRC" || die "clone hexagonrpc 失败"
+    git -C "$HEXAGON_SRC" checkout --quiet da7a3742ab8d5273a281b70ee11f16fb2cb6a690 || die "hexagonrpc checkout 失败"
+fi
+
+# qbootctl（A/B slot 切换，防砖链核心；仅需 kernel-headers）
+QBOOTCTL_REV="39a6e6daaf029fb0a083777679a15ea2c18f72de"
+QBOOTCTL_TB="$LOCAL_SRC/qbootctl-$QBOOTCTL_REV.tar.gz"
+if [ ! -s "$QBOOTCTL_TB" ]; then
+    curl -fL --retry 3 --connect-timeout 15 --max-time 180 -o "$QBOOTCTL_TB" \
+        "https://codeload.github.com/linux-msm/qbootctl/tar.gz/$QBOOTCTL_REV" \
+        || die "下载 qbootctl 源码失败"
+fi
+[ "$(sha256sum "$QBOOTCTL_TB" | cut -d' ' -f1)" = "9dc68fdc00309dacedaf5077d83c673f531c4abce37a65453830455b8de8b67b" ] \
+    || die "qbootctl 源码 sha256 不匹配"
+
+# 解压 + 打补丁（幂等：只在目标目录缺失时重建）
+log "解压并打补丁 libssc / iio-sensor-proxy / qbootctl"
+if [ ! -f "$TREE/root/build/libssc/meson.build" ]; then
+    rm -rf "$TREE/root/build/libssc"
+    # libssc orig tarball 顶层目录即 libssc/（无需 rename）
+    tar -xzf "$LIBssc_TB" -C "$TREE/root/build"
+    [ -d "$TREE/root/build/libssc" ] || die "libssc 解包目录异常"
+    patch -d "$TREE/root/build/libssc" -p1 -i "$REPO/vendor/patches/libssc-error-propagation.patch"
+fi
+if [ ! -f "$TREE/root/build/iio-sensor-proxy-3.9/meson.build" ]; then
+    rm -rf "$TREE/root/build/iio-sensor-proxy-3.9"
+    tar -xzf "$IIO_TB" -C "$TREE/root/build"
+    patch -d "$TREE/root/build/iio-sensor-proxy-3.9" -p1 -i "$REPO/vendor/patches/0001-claim-race.patch"
+fi
+if [ ! -f "$TREE/root/build/hexagonrpc/meson.build" ]; then
+    rm -rf "$TREE/root/build/hexagonrpc"
+    mkdir -p "$TREE/root/build/hexagonrpc"
+    # git archive 输出的是仓库根内容（无顶层目录），直接解到 hexagonrpc/ 下
+    git -C "$HEXAGON_SRC" archive da7a3742ab8d5273a281b70ee11f16fb2cb6a690 | tar -x -C "$TREE/root/build/hexagonrpc"
+    [ -f "$TREE/root/build/hexagonrpc/meson.build" ] || die "hexagonrpc 源码解包异常"
+fi
+if [ ! -f "$TREE/root/build/qbootctl/meson.build" ]; then
+    rm -rf "$TREE/root/build/qbootctl"
+    mkdir -p "$TREE/root/build/qbootctl"
+    tar -xzf "$QBOOTCTL_TB" -C "$TREE/root/build/qbootctl" --strip-components=1 --no-same-owner
+    [ -f "$TREE/root/build/qbootctl/meson.build" ] || die "qbootctl 源码解包异常"
+fi
+log "本地包源码就绪"
+
+# ---------------------------------------------------------------------------
+# 5. chroot 配置（qemu-aarch64 用户态）
+# ---------------------------------------------------------------------------
+# 前提：host 必须已注册 qemu-aarch64 的 binfmt_misc，否则 chroot 执行 arm64 程序
+# 会报 Exec format error。若未注册则用系统标准定义补上。
+#   ★ 必须用 cat 保留字面 \xHH 让内核自行解析；若用 printf 转义，\x00 会变成
+#     NUL 字节导致 magic 被截断，误匹配所有 64-bit LE ELF → 所有命令 ELOOP。
+if [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
+    mountpoint -q /proc/sys/fs/binfmt_misc 2>/dev/null || \
+        mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+    if [ -f /usr/lib/binfmt.d/qemu-aarch64.conf ]; then
+        cat /usr/lib/binfmt.d/qemu-aarch64.conf > /proc/sys/fs/binfmt_misc/register 2>/dev/null || true
+    fi
+fi
+[ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || \
+    die "qemu-aarch64 binfmt 未注册（chroot 将无法执行 arm64 程序）"
+
+log "进入 chroot 配置..."
+mount -t proc  /proc "$TREE/proc"
+mount -t sysfs /sys  "$TREE/sys"
+mount -o bind  /dev  "$TREE/dev"
+mount -o bind  /dev/pts "$TREE/dev/pts"
+# 沙箱 host 的 /dev 是精简 tmpfs（无 fd/stdin/stdout/stderr），bind 进 chroot 后 dracut 等
+# 用进程替换 <(...)（/dev/fd/63）会报 No such file or directory，导致 install_items
+# （GPU 固件）与 add_drivers（panel 模块）静默失效。这里补上标准符号链接。
+ln -sfn /proc/self/fd "$TREE/dev/fd" 2>/dev/null || true
+ln -sfn fd/0 "$TREE/dev/stdin"  2>/dev/null || true
+ln -sfn fd/1 "$TREE/dev/stdout" 2>/dev/null || true
+ln -sfn fd/2 "$TREE/dev/stderr" 2>/dev/null || true
+install -m755 "$(command -v qemu-aarch64-static)" "$TREE/usr/bin/qemu-aarch64-static" 2>/dev/null || true
+# chroot 内 dnf 需要 DNS（glibc-langpack-zh 联网安装），复制宿主 resolv.conf，退出后删除
+cp /etc/resolv.conf "$TREE/etc/resolv.conf" 2>/dev/null || true
+# 沙箱有透明代理（zeroproxy）对 HTTPS 做 MITM，宿主通过 SSL_CERT_FILE 信任其
+# WorkBuddy Dedicated CA；chroot 用 env -i 清空环境、且 Fedora 自带 CA bundle 不含该根
+# 证书，导致 dnf 联网下载元数据/软件包报 Curl error 60（unable to get local issuer）。
+# 这里把代理 CA 幂等追加进 chroot 的 CA bundle，否则 glibc-langpack-zh 等会静默失败。
+if [ -f /etc/zeroproxy-tls/ca-bundle.pem ] \
+   && ! grep -q "WorkBuddy Dedicated CA" "$TREE/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem" 2>/dev/null; then
+    cat /etc/zeroproxy-tls/ca-bundle.pem >> "$TREE/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+    log "已追加代理 CA 到 chroot CA bundle（解决 dnf SSL 校验）"
+fi
+
+chroot "$TREE" /usr/bin/env -i PATH=/usr/bin:/usr/sbin:/bin:/sbin \
+    HOME=/root TERM=xterm /bin/bash -e <<'GUEST'
+set -e
+
+# --- fstab：根分区 = PARTLABEL=linux / btrfs，关透明压缩，首启扩容 ---
+# fstab 整个覆盖：只保留 PARTLABEL=linux /，天然清除 /boot、/boot/efi 残留项
+cat > /etc/fstab <<'EOF'
+PARTLABEL=linux / btrfs rw,relatime,x-systemd.growfs 0 1
+EOF
+
+# --- 基础配置 ---
+echo 'elish' > /etc/hostname
+timedatectl set-timezone Asia/Shanghai 2>/dev/null || ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+localectl set-locale LANG=zh_CN.UTF-8 2>/dev/null || {
+    echo 'LANG=zh_CN.UTF-8' > /etc/locale.conf
+}
+dnf -y install glibc-langpack-zh 2>/dev/null || true
+
+# --- 移除 Fedora 官方内核（保留 kernel-tools，内核模块已由自定义 7.2.0 提供）---
+dnf -y remove 'kernel' 'kernel-core' 'kernel-modules' 'kernel-modules-core' 2>/dev/null || true
+
+# --- 编译并安装本地包（libssc / iio-sensor-proxy / hexagonrpcd，传感器/自动旋转）---
+#     源码已由 4e 段解压+打补丁到 /root/build/。Fedora 45 里 protobuf-c 被
+#     protobuf3-c 替代，故用 protobuf3-c-devel；libssc 的 mocking 子目录需要
+#     python3-devel。iio-sensor-proxy 必须显式 -Dssc-support=enabled，否则编译
+#     出的二进制不含 Qualcomm SSC 驱动，传感器永远不可见。
+if [ -d /root/build/libssc ]; then
+    dnf -y install gcc gcc-c++ meson ninja-build python3-devel \
+        glib2-devel libqmi-devel protobuf3-c-devel libqrtr-glib-devel \
+        libgudev-devel polkit-devel systemd-devel >/dev/null 2>&1
+
+    echo '--- 编译 libssc ---'
+    ( cd /root/build/libssc && rm -rf build && \
+      meson setup build --prefix=/usr --buildtype=release --wrap-mode=nodownload && \
+      ninja -C build && ninja -C build install )
+
+    echo '--- 编译 iio-sensor-proxy（ssc-support=enabled）---'
+    ( cd /root/build/iio-sensor-proxy-3.9 && rm -rf build && \
+      meson setup build --prefix=/usr --buildtype=release \
+        -Dssc-support=enabled -Dtests=false -Dgtk-tests=false --wrap-mode=nodownload && \
+      ninja -C build && ninja -C build install )
+
+    echo '--- 编译 hexagonrpcd ---'
+    ( cd /root/build/hexagonrpc && rm -rf build && \
+      meson setup build --wrap-mode=nodownload --prefix=/usr --libdir=lib --buildtype=release && \
+      ninja -C build && \
+      DESTDIR=/root/stage-hexagonrpcd meson install -C build --no-rebuild && \
+      install -D -m755 /root/stage-hexagonrpcd/usr/lib/libhexagonrpc.so.0.5 /usr/lib/libhexagonrpc.so.0.5 && \
+      install -D -m755 /root/stage-hexagonrpcd/usr/bin/hexagonrpcd /usr/bin/hexagonrpcd )
+
+    ldconfig
+    echo '--- 本地包核对 ---'
+    ls -la /usr/lib64/libssc.so.2 /usr/libexec/iio-sensor-proxy /usr/bin/hexagonrpcd 2>&1
+    command -v hexagonrpcd >/dev/null && echo "OK: hexagonrpcd" || echo "WARN: hexagonrpcd 缺失"
+else
+    echo 'WARN: /root/build/libssc 不存在，跳过本地包编译（传感器将不可用）'
+fi
+
+# --- 编译 qbootctl（A/B slot 切换，防砖链核心；仅需 kernel-headers）---
+if [ -d /root/build/qbootctl ]; then
+    dnf -y install kernel-headers >/dev/null 2>&1 || true
+    echo '--- 编译 qbootctl ---'
+    ( cd /root/build/qbootctl && rm -rf build && \
+      meson setup build --prefix=/usr --buildtype=release --wrap-mode=nodownload && \
+      ninja -C build && \
+      install -D -m755 build/qbootctl /usr/local/bin/qbootctl )
+    command -v qbootctl >/dev/null 2>&1 && echo 'OK: qbootctl' || echo 'WARN: qbootctl 缺失'
+else
+    echo 'WARN: /root/build/qbootctl 不存在，跳过 qbootctl 编译（防砖 A/B 切换将不可用）'
+fi
+
+# --- 生成 dracut initramfs（GPU 早期固件 + 模块加载顺序）---
+#   msm / ufs_qcom / btrfs 均已内置 =y，initramfs 只需：
+#     add_drivers   面板 panel-novatek-nt36523 早期加载（DRM 早期 probe 需 GPU 固件）
+#     install_items GPU 固件 a650_gmu.bin / a650_sqe.fw / a650_zap.mbn
+#     omit_drivers  触控 nt36523_ts + remoteproc qcom_q6v5_pas 延后到 root 挂载后，
+#                   避免固件就绪前 probe 返回 -2 且不重试 → 设备永久失效
+cat > /etc/dracut.conf.d/elish.conf <<'DRACUT'
+add_drivers+=" panel-novatek-nt36523 "
+omit_drivers+=" nt36523_ts qcom_q6v5_pas "
+install_items+=" /usr/lib/firmware/qcom/a650_gmu.bin /usr/lib/firmware/qcom/a650_sqe.fw /usr/lib/firmware/qcom/sm8250/xiaomi/elish/a650_zap.mbn "
+# 显式 gzip 压缩（对齐原项目 mkinitcpio COMPRESSION="gzip"）
+compress="gzip"
+# 关闭 x86 microcode 早期段：目标为 arm64 平板，chroot 内 /proc/cpuinfo 读到的是宿主
+# AMD x86 CPU，dracut 会误生成 AuthenticAMD.bin（对 arm64 无用）；关闭后 initramfs 更干净，
+# 也避免"early microcode cpio + gzip 主镜像"的多段拼接结构。
+early_microcode="no"
+DRACUT
+# 选自定义内核版本：排除 Fedora 官方内核（fc45）残留；管道加 || true 防 pipefail SIGPIPE
+KVER=$(ls /lib/modules | grep -v 'fc45' | head -1 || true)
+[ -n "$KVER" ] || KVER=$(ls /lib/modules | head -1 || true)
+[ -n "$KVER" ] || { echo "错误: /lib/modules 为空，无法确定自定义内核版本" >&2; exit 1; }
+dracut --force --kver "$KVER" --no-hostonly "/boot/initramfs-$KVER.img"
+ln -sf "initramfs-$KVER.img" /boot/initramfs.img
+echo "initramfs 生成完成: $(ls -la /boot/initramfs* 2>/dev/null)"
+
+# --- ★ 移除 LibreOffice 及其全部组件 ---
+#     libreoffice* 覆盖 core/calc/writer/impress/draw/base/data/ure/dict-*/langpack-*
+#     autocorr-*   是 LibreOffice 的自动更正数据（非 libreoffice 前缀，需单独删）
+dnf -y remove 'libreoffice*' 'autocorr-*'
+
+# --- 创建系统用户（systemd-sysusers，含 fastrpc：hexagonrpcd-sdsp 以 User=fastrpc 运行）---
+#     configs/rootfs 里的 usr/lib/sysusers.d/elish-fastrpc.conf 已随 4d 复制进来。
+systemd-sysusers 2>/dev/null || true
+
+# --- 启用设备服务（对齐原项目 apply_systemd；直接建 symlink，不依赖 chroot 内 systemctl）---
+# 预置 symlink（multi-user.target.wants / timers.target.wants）已随 configs/rootfs 复制，
+# 覆盖 elish-bt-mac / elish-bt-autoconnect / elish-fastcharge / elish-powerprofiles /
+# wlp-mac / elish-flatpak-setup.timer；这里补齐需要手动 enable 的服务。
+UNIT=/etc/systemd/system
+mkdir -p "$UNIT/multi-user.target.wants" "$UNIT/sysinit.target.wants"
+
+# 防砖服务（oneshot，开机 qbootctl -m 标记 slot 成功；排查时可 disable/mask）
+ln -sfn "$UNIT/elish-mark-boot.service" "$UNIT/multi-user.target.wants/elish-mark-boot.service"
+
+# log2ram（/var/log 进 tmpfs，降低 UFS 磨损；WantedBy=sysinit.target）
+ln -sfn "$UNIT/log2ram.service" "$UNIT/sysinit.target.wants/log2ram.service"
+
+# 蓝牙（QCA6390；Fedora 默认未 enable）
+[ -f /usr/lib/systemd/system/bluetooth.service ] && \
+    ln -sfn /usr/lib/systemd/system/bluetooth.service "$UNIT/multi-user.target.wants/bluetooth.service"
+
+# iio-sensor-proxy 是静态单元（无 [Install]），原项目用 ln 到 multi-user.target.wants 启用
+[ -f /usr/lib/systemd/system/iio-sensor-proxy.service ] && \
+    ln -sfn /usr/lib/systemd/system/iio-sensor-proxy.service "$UNIT/multi-user.target.wants/iio-sensor-proxy.service"
+
+# hexagonrpcd-sdsp（FastRPC 传感器 DSP 守护进程，仅在本地包编译安装后 enable）
+# elish-qcom-rootfs.service 通过 hexagonrpcd-sdsp.service 的 Requires= 自动拉起，无需单独 enable
+if [ -x /usr/bin/hexagonrpcd ]; then
+    ln -sfn /usr/lib/systemd/system/hexagonrpcd-sdsp.service "$UNIT/multi-user.target.wants/hexagonrpcd-sdsp.service"
+fi
+
+# GDM + 图形目标（保留 GNOME Initial Setup，不预置用户）
+ln -sfn /usr/lib/systemd/system/gdm.service "$UNIT/display-manager.service"
+ln -sfn /usr/lib/systemd/system/graphical.target "$UNIT/default.target"
+
+# mask 与 NetworkManager/chrony 冲突或 Fedora 不需要的单元（对齐原项目 apply_systemd）
+for u in systemd-networkd.service systemd-networkd.socket \
+         systemd-networkd-varlink.socket systemd-networkd-varlink-metrics.socket \
+         systemd-networkd-wait-online.service systemd-timesyncd.service \
+         systemd-time-wait-sync.service systemd-firstboot.service; do
+    ln -sfn /dev/null "$UNIT/$u"
+done
+# 撤销原项目 f2fs 时代的 fstrim.timer mask：btrfs 需要定期 discard 维持 UFS 写入性能
+rm -f "$UNIT/fstrim.timer"
+
+# --- 编译桌面缓存（gschemas + dconf，对齐原项目 compile_desktop_caches）---
+#     注入的 elish-* 服务带 gschema override 与 dconf 配置，须在 chroot 内编译生效
+glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null || true
+dconf update 2>/dev/null || true
+
+# --- 清理 dnf 缓存，减小镜像体积 ---
+dnf clean all 2>/dev/null || true
+rm -rf /var/cache/dnf/* 2>/dev/null || true
+
+echo '=== 移除 LibreOffice 后核对（应无输出）==='
+rpm -qa | grep -iE 'libreoffice|autocorr' || echo 'OK: LibreOffice 已全部移除'
+echo '=== qbootctl 核对 ==='
+/usr/local/bin/qbootctl -h 2>&1 | head -3 || true
+GUEST
+
+# 卸载 chroot 挂载
+rm -f "$TREE/usr/bin/qemu-aarch64-static" "$TREE/etc/resolv.conf" 2>/dev/null || true
+for m in "$TREE/dev/pts" "$TREE/dev" "$TREE/sys" "$TREE/proc"; do
+    mountpoint -q "$m" 2>/dev/null && umount "$m" 2>/dev/null || true
+done
+
+# ---------------------------------------------------------------------------
+# 5b. 导出 initramfs（供 build-esp.sh 使用）
+# ---------------------------------------------------------------------------
+mkdir -p "$REPO/output/initramfs"
+if compgen -G "$TREE/boot/initramfs*.img" >/dev/null; then
+    cp -f "$TREE"/boot/initramfs*.img "$REPO/output/initramfs/"
+    log "initramfs 已导出: $(ls -la "$REPO/output/initramfs/")"
+else
+    die "未找到生成的 initramfs（$TREE/boot/initramfs*.img）——dracut 阶段可能失败"
+fi
+
+# ---------------------------------------------------------------------------
+# 5c. 校验 initramfs 内容（防 dracut 静默缺件）
+#     dracut 产物可能带「early microcode cpio + 压缩主镜像」拼接结构，且主镜像可能
+#     是 gzip/zstd，直接用 file/grep 会误判为「缺件」。这里正确解压后核对关键项：
+#       panel-novatek-nt36523（面板，add_drivers）
+#       a650_gmu.bin / a650_sqe.fw / a650_zap.mbn（GPU 早期固件，install_items）
+#       nt36523_ts / qcom_q6v5_pas（须被 omit_drivers 排除）
+# ---------------------------------------------------------------------------
+INITRD_PATH=$(ls "$REPO"/output/initramfs/initramfs*.img | head -1)
+log "校验 initramfs 内容: $INITRD_PATH"
+python3 - "$INITRD_PATH" <<'PYEOF'
+import gzip, subprocess, sys
+
+p = sys.argv[1]
+data = open(p, 'rb').read()
+
+# dracut 产物可能是「纯 gzip」或「early microcode cpio + gzip 主镜像」拼接。
+# 只按 gzip 流解出主 initramfs。
+if data[:2] == b'\x1f\x8b':
+    dec = gzip.decompress(data)
+else:
+    tr = data.find(b'TRAILER!!!')
+    idx = data.find(b'\x1f\x8b', tr) if tr > 0 else -1
+    if idx <= 0:
+        raise SystemExit("无法识别 initramfs 压缩格式（期望 gzip，或 early_cpio+gzip）")
+    dec = gzip.decompress(data[idx:])
+
+# 用 cpio 提取「文件名列表」做精确匹配——不要对解压后的字节做子串搜索：
+# modules.dep/modules.alias 里也含 nt36523_ts/q6v5_pas 等文本，会误判为「模块被打包」。
+names = subprocess.run(
+    ['cpio', '-it', '--quiet'], input=dec, capture_output=True
+).stdout.decode('utf-8', 'replace').splitlines()
+
+def has_file(suffix):
+    return any(n == suffix or n.endswith('/' + suffix) for n in names)
+
+checks = [
+    ("panel-novatek-nt36523.ko.zst (面板模块)", "panel-novatek-nt36523.ko.zst", True),
+    ("a650_gmu.bin (GPU 固件)", "a650_gmu.bin", True),
+    ("a650_sqe.fw  (GPU 固件)", "a650_sqe.fw",  True),
+    ("a650_zap.mbn (GPU 固件)", "a650_zap.mbn", True),
+    ("nt36523_ts.ko.zst (触控，应排除)",  "nt36523_ts.ko.zst",  False),
+    ("qcom_q6v5_pas.ko.zst (应排除)",      "qcom_q6v5_pas.ko.zst", False),
+]
+failed = 0
+for label, f, want in checks:
+    hit = has_file(f)
+    ok = (hit == want)
+    if not ok:
+        failed += 1
+    print(f"  {'OK' if ok else 'FAIL'}  {label}: {'命中' if hit else '未命中'} (期望{'命中' if want else '排除'})")
+mods = sum(1 for n in names if n.endswith('.ko') or n.endswith('.ko.zst'))
+print(f"  主 initramfs 解压后 {len(dec)} 字节，含内核模块 {mods} 个")
+if failed:
+    raise SystemExit(f"initramfs 内容校验失败：{failed} 项不符")
+print("  initramfs 内容校验通过")
+PYEOF
+
+
+# ---------------------------------------------------------------------------
+# 6. 打包 btrfs 镜像（mkfs.btrfs + 复制，避免 sload 的稀疏问题）
+# ---------------------------------------------------------------------------
+ROOTFS_IMG="$OUT_DIR/$ROOTFS_IMG_NAME"
+# 树内容大小 + 约 30% 余量，最小 8G
+TREE_SIZE=$(du -sm "$TREE" | cut -f1)
+IMG_SIZE=$(( TREE_SIZE * 130 / 100 ))
+[ "$IMG_SIZE" -lt 8192 ] && IMG_SIZE=8192
+log "镜像大小: ${IMG_SIZE}M（树内容 ${TREE_SIZE}M）"
+
+rm -f "$ROOTFS_IMG"
+truncate -s "${IMG_SIZE}M" "$ROOTFS_IMG"
+mkfs.btrfs -f -L "$ROOTFS_LABEL" "$ROOTFS_IMG" >/dev/null
+
+mkdir -p "$WORK/img-mnt"
+mount -o loop "$ROOTFS_IMG" "$WORK/img-mnt"
+log "写入 btrfs 镜像内容..."
+rsync -a --info=progress2 "$TREE/" "$WORK/img-mnt/"
+umount "$WORK/img-mnt"
+
+log "完成: $ROOTFS_IMG ($(stat -c%s "$ROOTFS_IMG") bytes)"
+log "校验 sha256: $(sha256sum "$ROOTFS_IMG" | cut -d' ' -f1)"

@@ -3,10 +3,9 @@
 # build-uboot.sh — build the U-Boot payload that goes into boot_b for
 #                  xiaomi-elish (SM8250) and wrap it in an Android v0 boot image.
 #
-#   config : qcom_defconfig + board/qualcomm/qcom-phone.config + configs/uboot/elish.config
+#   config : qcom_defconfig + board/qualcomm/qcom-phone.config + vendor/uboot/elish.config
 #   image  : u-boot-nodtb.bin.gz immediately followed by the elish CSOT DTB,
-#            with NO padding (docs/decisions.md D-018), packed by
-#            scripts/make-bootimg.py; there is no ramdisk.
+#            with no padding, packed by vendor/uboot/make-bootimg.py; no ramdisk.
 #   output : <OUT_DIR>/u-boot.img, u-boot.img.sha256, + rows in --manifest
 #
 # Usage: build-uboot.sh [--rebuild] [--fetch] [--out-dir <dir>]
@@ -32,8 +31,8 @@ ROOT_DIR="${ROOT_DIR:-$REPO_DIR}"
 UBOOT_TAG="${UBOOT_TAG:-v2026.10}"
 UBOOT_URL="${UBOOT_URL:-https://github.com/u-boot/u-boot/archive/refs/tags/${UBOOT_TAG}.tar.gz}"
 UBOOT_SHA256="${UBOOT_SHA256:-f943a88389c8fd70a6b0d061a88267465e143c7ca6ea2b75837ab20f5b60c739}"
-FRAGMENT="${FRAGMENT:-$REPO_DIR/configs/uboot/elish.config}"
-PATCH_DIR="${PATCH_DIR:-$REPO_DIR/configs/uboot/patches}"
+FRAGMENT="${FRAGMENT:-$REPO_DIR/vendor/uboot/elish.config}"
+PATCH_DIR="${PATCH_DIR:-$REPO_DIR/vendor/uboot/patches}"
 # A payload without these patches is not the elish payload; the build stops
 # instead of producing an image from a silently emptied patch directory.
 REQUIRED_PATCHES="${REQUIRED_PATCHES:-0001-lib-rsa-openssl4-engine-stubs.patch}"
@@ -46,7 +45,7 @@ MIRROR="${MIRROR:-https://geo.mirror.pkgbuild.com}"
 BUILD_DIR="${BUILD_DIR:-$ROOT_DIR/.build/uboot}"
 SRC_DIR="${SRC_DIR:-$BUILD_DIR/src/u-boot-${UBOOT_TAG#v}}"
 OBJ_DIR="${OBJ_DIR:-$BUILD_DIR/obj}"
-OUT_DIR="${OUT_DIR:-$ROOT_DIR/output/$(date +%Y%m%d)/uboot}"
+OUT_DIR="${OUT_DIR:-$ROOT_DIR/output/uboot}"
 MANIFEST="${MANIFEST:-$OUT_DIR/MANIFEST.boot}"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}"
 TARBALL="$DL_DIR/u-boot-${UBOOT_TAG}.tar.gz"
@@ -62,7 +61,7 @@ usage: build-uboot.sh [--rebuild] [--fetch] [--out-dir <dir>] [--manifest <file>
   --rebuild        remove $OBJ_DIR before building (source tree is kept)
   --fetch          re-download the pinned U-Boot tarball and re-extract the
                    source tree (drops a cached patch set; it is reapplied)
-  --out-dir <dir>  output directory (default: <repo>/output/<date>/uboot)
+  --out-dir <dir>  output directory (default: <repo>/output/uboot)
   --manifest <f>   manifest file to update (default: <out-dir>/MANIFEST.boot)
   --print-inputs-digest
                    print the digest of every build input (this script, the
@@ -399,8 +398,7 @@ write_manifest() {
   {
     printf '# MANIFEST.boot — 可刷入 U-Boot 产物 | 字段: 路径|目标分区|SHA256|构建时间(UTC)|大小(字节)\n'
     printf '# 生成: scripts/build-uboot.sh (module=boot)  uboot=%s  dtb=%s\n' "$UBOOT_TAG" "$DTB_NAME"
-    # boot/ prefix: --out-dir is output/<date>/boot, which is what
-    # collect-manifest.sh and build-release.sh walk.
+    # boot/ 前缀标注该产物刷入的目标分区（boot_b）。
     for name in u-boot.img u-boot.img.sha256; do
       sha="$(sha256sum "$OUT_DIR/$name" | cut -d' ' -f1)"
       size="$(stat -c%s "$OUT_DIR/$name")"
@@ -477,14 +475,14 @@ pack_image() {
   dtb="$(collect_dtb)"
   gzip -9 -n -c "$nodtb" >"$gz"
   mkdir -p "$OUT_DIR"
-  log "kernel: $(stat -c%s "$gz") bytes gz + dtb $(stat -c%s "$dtb") bytes, no padding (D-018)"
+  log "kernel: $(stat -c%s "$gz") bytes gz + dtb $(stat -c%s "$dtb") bytes, no padding"
   # No --ramdisk: an empty segment, U-Boot has no initramfs.
-  python3 "$REPO_DIR/scripts/make-bootimg.py" \
+  python3 "$REPO_DIR/vendor/uboot/make-bootimg.py" \
     --kernel "$gz" --dtb "$dtb" \
     --cmdline "quiet" --name "u-boot" \
     --out "$OUT_DIR/u-boot.img" >"$BUILD_DIR/pack.log" 2>&1 ||
     { cat "$BUILD_DIR/pack.log" >&2; die "make-bootimg.py failed"; }
-  python3 "$REPO_DIR/scripts/make-bootimg.py" --verify --input "$OUT_DIR/u-boot.img" \
+  python3 "$REPO_DIR/vendor/uboot/make-bootimg.py" --verify --input "$OUT_DIR/u-boot.img" \
     >"$BUILD_DIR/verify.log" 2>&1 ||
     { cat "$BUILD_DIR/verify.log" >&2; die "u-boot.img failed verification"; }
   grep -qx 'verify.status = OK' "$BUILD_DIR/verify.log" || die "verify.status is not OK"

@@ -1,1 +1,164 @@
-English-README.md
+# xiaomi-elish Fedora 45 Port
+
+**English** | [简体中文](README.zh-CN.md)
+
+Ports the Xiaomi Pad 5 Pro (codename `elish`, Qualcomm SM8250) from the Arch Linux ARM setup
+of the upstream project [Magma-71453/xiaomi-mipad5pro-archlinuxarm](https://github.com/Magma-71453/xiaomi-mipad5pro-archlinuxarm)
+to **Fedora 45 Workstation + btrfs + GNOME**.
+
+Boot chain (same U-Boot/ESP approach as the latest upstream):
+
+```
+ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(btrfs Fedora root)
+```
+
+---
+
+## 1. Repository layout
+
+```
+fedora-elish/
+├── build-kernel.sh         # ① kernel build (Image / dtbs / modules)
+├── build-rootfs.sh         # ② rootfs build (firmware tree / services / local packages + initramfs)
+├── build-esp.sh            # ③ ESP image build (systemd-boot + kernel + initramfs + DTB)
+├── scripts/                # build & flashing scripts
+│   ├── build-uboot.sh      #   ⓪ U-Boot build (can reuse the upstream artifact, see below)
+│   └── flash.bat           #   Windows one-click flash (erase dtbo_b + flash boot_b/esp/linux)
+├── vendor/                 # static assets vendored from upstream (self-contained, no upstream dependency)
+│   ├── kernel/             #   pmOS kernel base config + 7 patches
+│   ├── rootfs/             #   elish-* device services/scripts/UCM/dconf (former configs/rootfs)
+│   ├── patches/            #   local package patches for libssc / iio-sensor-proxy
+│   └── uboot/              #   U-Boot config fragment + patches + make-bootimg.py
+├── fragments/              # Fedora kernel config fragments (btrfs built-in / bluetooth / THP)
+├── configs/                # project-owned configs (anti-brick service elish-mark-boot.service)
+├── docs/                   # documentation
+│   ├── Technical-Roadmap.md    #   overall technical blueprint (how, in what order)
+│   └── Installation-Guide.md   #   zero to boot (partition + flash + dual-boot, end-user facing)
+├── tools/                  # tools shipped with the release package (git-ignored, not in repo)
+│   ├── parted              #   aarch64 static partitioning tool (pushed to the tablet for manual partitioning)
+│   └── windows/            #   fastboot.exe / adb.exe + runtime libraries
+├── output/                 # build artifacts (for flashing, do not edit; git-ignored)
+└── .build/                 # build cache & intermediates (git-ignored, safe to delete and rebuild)
+```
+
+---
+
+## 2. Prerequisites
+
+### Common (all scripts)
+- Linux (x86_64 or aarch64), **root privileges** (loop devices / chroot / mounts)
+- `bash` `curl` `git` `rsync` `python3` `sha256sum` `tar` `gzip` `xz`
+
+### build-kernel.sh (cross-compilation, clang/LLVM)
+- `clang` `ld.lld` `llvm-ar` `llvm-nm` `llvm-objcopy` `pahole` `flex` `bison` `bc` `make` `perl` `dtc`
+
+### build-rootfs.sh (chroot + qemu user mode)
+- `qemu-aarch64-static` (with binfmt_misc registered)
+- `losetup` `kpartx` `mount` `btrfs` `mkfs.btrfs` `depmod` (kmod package) `xz`
+- kernel module injection uses `tar --zstd` (zstd support)
+
+### build-esp.sh
+- `mkfs.fat` `fsck.fat` (dosfstools) `mcopy` `mdir` `mmd` (mtools)
+
+### scripts/build-uboot.sh (optional)
+- `aarch64-linux-gnu-gcc` + `aarch64-linux-gnu-ld.bfd` (GNU cross toolchain, **ld.lld must NOT be used**)
+
+> On Debian/Ubuntu: `apt install qemu-user-static binfmt-support kmod btrfs-progs dosfstools mtools xz-utils clang lld llvm pahole flex bison bc libelf-dev gcc-aarch64-linux-gnu`
+
+---
+
+## 3. Build
+
+Run in dependency order; artifacts are written to `output/`:
+
+```sh
+# ⓪ (optional) U-Boot → output/uboot/u-boot.img
+#    You can also reuse the upstream's verified artifact (sha256 in docs/Installation-Guide.md).
+bash scripts/build-uboot.sh
+
+# ① kernel → output/kernel/{Image, Image.gz, dtbs/, modules.tar.zst, config-fedora}
+bash build-kernel.sh
+
+# ② rootfs → output/rootfs/rootfs.img + output/initramfs/initramfs-*.img
+#    Longest step (downloads a 3.2G Fedora raw image + compiles 4 local packages under qemu), ~40-60 min.
+bash build-rootfs.sh            # add --skip-download if the image is already downloaded
+
+# ③ ESP → output/esp/esp-csot.img
+bash build-esp.sh \
+  --kernel  output/kernel/Image \
+  --initrd  output/initramfs/initramfs-7.2.0.img \
+  --dtb-csot output/kernel/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb \
+  --dtb-boe  output/kernel/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb \
+  --efi     output/efi/BOOTAA64.EFI \
+  --out-dir output/esp \
+  --panel   csot
+```
+
+The three flashing artifacts come together as:
+
+| Artifact | Target partition | Purpose |
+|----------|------------------|---------|
+| `output/uboot/u-boot.img` | `boot_b` | U-Boot (first stage of the A/B boot chain) |
+| `output/esp/esp-csot.img` / `esp-boe.img` | `esp` | systemd-boot + kernel + initramfs + DTB (pick one per panel) |
+| `output/rootfs/rootfs.img` | `linux` | Fedora btrfs root partition |
+
+Flashing and on-device verification: see `docs/Installation-Guide.md` (manual partitioning + Windows one-click flash).
+
+---
+
+## 4. Reproducibility
+
+This project is **self-contained** and can be rebuilt on any Linux machine:
+
+- **Static assets are vendored**: kernel base config, 7 patches, elish-* device services, UCM,
+  dconf, local package patches, U-Boot config/patch/make-bootimg.py are all under `vendor/`;
+  the upstream repo is no longer read.
+- **Large files are downloaded over the network** (URL + sha256 pinned in the scripts, verified before use):
+  - Fedora 45 raw image (3.2G)
+  - pmOS kernel source tarball (~266M, gitlab.postmarketos.org)
+  - device firmware archive elish-firmware (~27M, GitHub)
+  - libssc / iio-sensor-proxy / hexagonrpc sources
+  - GPU firmware a650_gmu.bin / a650_sqe.fw / a650_zap.mbn
+  - U-Boot v2026.10 source (~47M)
+- **Optional cache reuse**: set `SRC_REPO` / `REPO_DIR` to an upstream clone to reuse its
+  pre-warmed download cache (kernel source, firmware archive) and skip re-downloading.
+  Without it, everything downloads independently — functionally equivalent.
+
+```sh
+# Optional: reuse the upstream cache to speed things up (acceleration only, not required)
+SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
+```
+
+### Key differences from upstream
+
+| Dimension | Upstream (Arch) | This project (Fedora) |
+|-----------|-----------------|-----------------------|
+| Root filesystem | f2fs | btrfs (flattened subvolumes, transparent compression off, discard on) |
+| initramfs | mkinitcpio | dracut (module load ordering + early GPU firmware) |
+| Kernel | pmOS source + patches | same source + patches, with btrfs/bluetooth/THP fragments |
+| Package manager | pacman | dnf (LibreOffice and the stock kernel removed) |
+| A/B anti-brick | qbootctl | qbootctl (compiled & installed inside chroot) |
+| Sensor stack | libssc + iio-sensor-proxy + hexagonrpcd | same sources, built locally after installing deps via dnf |
+
+---
+
+## 5. Current status (2026-12-13)
+
+- ✅ Boot chain (U-Boot / ESP / rootfs) — all three artifacts build and are checksum-verified
+- ✅ Kernel (7 patches + btrfs + bluetooth + THP) compiles
+- ✅ rootfs customization: LibreOffice removed, qbootctl added, btrfs flattened, firmware tree
+  injected, elish-* services injected, sensor local packages (libssc/iio-sensor-proxy/hexagonrpcd)
+  compiled & installed
+- ✅ initramfs: panel module + early GPU firmware included, touch/remoteproc excluded
+- ⏳ First on-device flash pending (touch/bluetooth/Wi-Fi/sensors need real-device verification)
+
+---
+
+## 6. License
+
+This project is derived from [Magma-71453/xiaomi-mipad5pro-archlinuxarm](https://github.com/Magma-71453/xiaomi-mipad5pro-archlinuxarm)
+(GPL-2.0) and keeps the **GPL-2.0** license — see [LICENSE](./LICENSE).
+
+---
+
+*Technical blueprint: `docs/Technical-Roadmap.md`. Flashing steps: `docs/Installation-Guide.md`.*

@@ -1,0 +1,160 @@
+# xiaomi-elish Fedora 45 移植
+
+[English](README.md) | **简体中文**
+
+把小米平板 5 Pro（代号 elish，高通 SM8250）从原项目 [Magma-71453/xiaomi-mipad5pro-archlinuxarm](https://github.com/Magma-71453/xiaomi-mipad5pro-archlinuxarm)
+的 Arch Linux ARM 方案，改造为 **Fedora 45 Workstation + btrfs + GNOME**。
+
+启动链（与原项目最新版 U-Boot/ESP 方案一致）：
+
+```
+ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(btrfs Fedora 根分区)
+```
+
+---
+
+## 一、目录结构
+
+```
+fedora-elish/
+├── build-kernel.sh         # ① 内核构建（Image/dtbs/modules）
+├── build-rootfs.sh         # ② rootfs 构建（固件树/服务/本地包注入 + initramfs）
+├── build-esp.sh            # ③ ESP 镜像构建（systemd-boot + 内核 + initramfs + DTB）
+├── scripts/                # 构建与刷机脚本
+│   ├── build-uboot.sh      #   ⓪ U-Boot 构建（可复用原项目产物，见下）
+│   └── flash.bat           #   Windows 一键刷机（擦 dtbo_b + 刷 boot_b/esp/linux）
+├── vendor/                 # 从原项目 vendor 的静态资产（本项目已自包含，不依赖原项目）
+│   ├── kernel/             #   pmOS 内核 base config + 7 个补丁
+│   ├── rootfs/             #   elish-* 设备服务/脚本/UCM/dconf（原 configs/rootfs）
+│   ├── patches/            #   libssc / iio-sensor-proxy 的本地包补丁
+│   └── uboot/              #   U-Boot config fragment + 补丁 + make-bootimg.py
+├── fragments/              # Fedora 版内核 config fragment（btrfs 内置/蓝牙补全/THP）
+├── configs/                # 本项目自有配置（防砖服务 elish-mark-boot.service）
+├── docs/                   # 项目文档
+│   ├── 技术路线.md         #   整体技术方案蓝图（怎么做、按什么顺序）
+│   └── 安装指南.md         #   从零到开机（分区 + 刷机 + 双启动，面向最终用户）
+├── tools/                  # 随发布包分发的工具（git 忽略，不进仓库）
+│   ├── parted              #   aarch64 静态分区工具（手动分区时推送到平板）
+│   └── windows/            #   fastboot.exe / adb.exe + 运行库
+├── output/                 # 构建产物（刷机用，勿手改；git 忽略）
+└── .build/                 # 构建缓存与中间产物（git 忽略，可整目录删除重建）
+```
+
+---
+
+## 二、前置依赖
+
+### 通用（所有脚本）
+- Linux（x86_64 或 aarch64 均可），**root 权限**（loop 设备 / chroot / 挂载）
+- `bash` `curl` `git` `rsync` `python3` `sha256sum` `tar` `gzip` `xz`
+
+### build-kernel.sh（交叉编译，clang/LLVM）
+- `clang` `ld.lld` `llvm-ar` `llvm-nm` `llvm-objcopy` `pahole` `flex` `bison` `bc` `make` `perl` `dtc`
+
+### build-rootfs.sh（chroot + qemu 用户态）
+- `qemu-aarch64-static`（并已注册 binfmt_misc）
+- `losetup` `kpartx` `mount` `btrfs` `mkfs.btrfs` `depmod`（kmod 包）`xz`
+- 内核模块注入用 `tar --zstd`（zstd 支持）
+
+### build-esp.sh
+- `mkfs.fat` `fsck.fat`（dosfstools）`mcopy` `mdir` `mmd`（mtools）
+
+### scripts/build-uboot.sh（可选）
+- `aarch64-linux-gnu-gcc` + `aarch64-linux-gnu-ld.bfd`（GNU 交叉工具链，**不能用 ld.lld**）
+
+> 建议在 Debian/Ubuntu 系上：`apt install qemu-user-static binfmt-support kmod btrfs-progs dosfstools mtools xz-utils clang lld llvm pahole flex bison bc libelf-dev gcc-aarch64-linux-gnu`
+
+---
+
+## 三、构建流程
+
+按依赖顺序执行，产物写入 `output/`：
+
+```sh
+# ⓪（可选）U-Boot → output/uboot/u-boot.img
+#   也可直接复用原项目已验证产物（sha256 见 docs/安装指南.md），无需重编。
+bash scripts/build-uboot.sh
+
+# ① 内核 → output/kernel/{Image, Image.gz, dtbs/, modules.tar.zst, config-fedora}
+bash build-kernel.sh
+
+# ② rootfs → output/rootfs/rootfs.img + output/initramfs/initramfs-*.img
+#   耗时最长（下载 3.2G Fedora raw + qemu 模拟编译 4 个本地包），约 40-60 分钟。
+bash build-rootfs.sh            # 已下载过可加 --skip-download 跳过镜像下载
+
+# ③ ESP → output/esp/esp-csot.img
+bash build-esp.sh \
+  --kernel  output/kernel/Image \
+  --initrd  output/initramfs/initramfs-7.2.0.img \
+  --dtb-csot output/kernel/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb \
+  --dtb-boe  output/kernel/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb \
+  --efi     output/efi/BOOTAA64.EFI \
+  --out-dir output/esp \
+  --panel   csot
+```
+
+三件刷机产物最终汇齐于：
+
+| 产物 | 目标分区 | 用途 |
+|------|----------|------|
+| `output/uboot/u-boot.img` | `boot_b` | U-Boot（A/B 启动链第一环） |
+| `output/esp/esp-csot.img` / `esp-boe.img` | `esp` | systemd-boot + 内核 + initramfs + DTB（按面板二选一） |
+| `output/rootfs/rootfs.img` | `linux` | Fedora btrfs 根分区 |
+
+刷写与真机验证见 `docs/安装指南.md`（手动分区教程 + Windows 一键刷机脚本）。
+
+---
+
+## 四、可移植性说明
+
+本项目已做到**自包含**，在任意 Linux 机器上均可复现构建：
+
+- **静态资产已 vendor**：内核 base config、7 个补丁、elish-* 设备服务、UCM、dconf、
+  本地包补丁、U-Boot config/patch/make-bootimg.py 全部收录在 `vendor/`，不再读取原项目。
+- **大文件走网络下载**（URL + sha256 固化在脚本内，落盘前校验）：
+  - Fedora 45 raw 镜像（3.2G）
+  - pmOS 内核源码 tarball（~266M，gitlab.postmarketos.org）
+  - 设备固件归档 elish-firmware（~27M，GitHub）
+  - libssc / iio-sensor-proxy / hexagonrpc 源码
+  - GPU 固件 a650_gmu.bin / a650_sqe.fw / a650_zap.mbn
+  - U-Boot v2026.10 源码（~47M）
+- **可选缓存加速**：设置 `SRC_REPO` / `REPO_DIR` 指向原项目克隆，可复用其已预热的
+  下载缓存（内核源码、固件归档），避免重复下载。不设置则独立下载，功能等价。
+
+```sh
+# 可选：复用原项目缓存加速（仅加速，非必需）
+SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
+```
+
+### 与原项目的关键差异
+
+| 维度 | 原项目 (Arch) | 本项目 (Fedora) |
+|------|--------------|-----------------|
+| 根文件系统 | f2fs | btrfs（打平子卷，关透明压缩，开 discard） |
+| initramfs | mkinitcpio | dracut（模块加载顺序 + GPU 早期固件） |
+| 内核 | pmOS 源码 + 补丁 | 同源码 + 补丁，换 btrfs/蓝牙/THP fragment |
+| 包管理 | pacman | dnf（移除 LibreOffice、官方内核） |
+| A/B 防砖 | qbootctl | qbootctl（chroot 内编译安装） |
+| 传感器栈 | libssc + iio-sensor-proxy + hexagonrpcd | 同源，dnf 安装依赖后本地编译 |
+
+---
+
+## 五、已知状态（2026-12-13）
+
+- ✅ 启动链（U-Boot / ESP / rootfs）三件产物可构建、已校验
+- ✅ 内核（7 补丁 + btrfs + 蓝牙补全 + THP）编译完成
+- ✅ rootfs 定制：移除 LibreOffice、加入 qbootctl、btrfs 打平、固件树注入、
+  elish-* 服务注入、传感器本地包（libssc/iio-sensor-proxy/hexagonrpcd）编译安装
+- ✅ initramfs：含面板模块 + GPU 早期固件，排除触控/remoteproc
+- ⏳ 真机首刷验证（触摸/蓝牙/Wi-Fi/传感器等设备能力需真机确认）
+
+---
+
+## 六、许可证
+
+本项目基于 [Magma-71453/xiaomi-mipad5pro-archlinuxarm](https://github.com/Magma-71453/xiaomi-mipad5pro-archlinuxarm)
+（GPL-2.0）改造，沿用 **GPL-2.0** 许可证，详见 [LICENSE](./LICENSE)。
+
+---
+
+*技术方案蓝图见《docs/技术路线.md》，刷写步骤见《docs/安装指南.md》。*
