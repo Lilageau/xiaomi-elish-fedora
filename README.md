@@ -59,6 +59,7 @@ fedora-elish/
 
 ### build-esp.sh
 - `mkfs.fat` `fsck.fat` (dosfstools) `mcopy` `mdir` `mmd` (mtools)
+- `bsdtar` (libarchive-tools) or `rpm2cpio` (rpm) + `cpio` (for auto-extracting systemd-boot)
 
 ### scripts/build-uboot.sh (optional)
 - `aarch64-linux-gnu-gcc` + `aarch64-linux-gnu-ld.bfd` (GNU cross toolchain, **ld.lld must NOT be used**)
@@ -84,12 +85,12 @@ bash build-kernel.sh
 bash build-rootfs.sh            # add --skip-download if the image is already downloaded
 
 # ③ ESP → output/esp/esp-csot.img
+#    --efi is optional: it auto-downloads systemd-boot and extracts it to output/efi/BOOTAA64.EFI
 bash build-esp.sh \
   --kernel  output/kernel/Image \
   --initrd  output/initramfs/initramfs-7.2.0.img \
   --dtb-csot output/kernel/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb \
   --dtb-boe  output/kernel/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb \
-  --efi     output/efi/BOOTAA64.EFI \
   --out-dir output/esp \
   --panel   csot
 ```

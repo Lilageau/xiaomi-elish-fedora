@@ -11,13 +11,48 @@
 #
 # 用法:
 #   build-esp.sh --kernel <Image> --initrd <file> --dtb-csot <file>
-#                --efi <BOOTAA64.EFI> --out-dir <dir> [--panel csot|boe|both]
-#                [--cmdline "..."]
+#                --out-dir <dir> [--panel csot|boe|both] [--cmdline "..."]
+#                [--efi <BOOTAA64.EFI>]
+#
+# --efi 可省略：缺省自动从 Fedora 仓库下载 systemd-boot-unsigned rpm 并提取
+# systemd-bootaa64.efi 到 output/efi/BOOTAA64.EFI（URL+sha256 固化，见 fetch_systemd_boot）。
 # =============================================================================
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 log() { printf '[build-esp] %s\n' "$*"; }
 die() { printf '[build-esp] ERROR: %s\n' "$*" >&2; exit 1; }
+
+# systemd-boot 引导器的官方来源（Fedora 45 Everything aarch64 仓库）。
+# 提取产物 systemd-bootaa64.efi 与旧 release 包内 BOOTAA64.EFI 逐字节一致。
+SD_BOOT_URL="https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/aarch64/os/Packages/s/systemd-boot-unsigned-262-3.fc45.aarch64.rpm"
+SD_BOOT_SHA256="63201c90d8809b520a011f213d88ecbdbd9bcc81ae66a9ebb86132ac9537fd19"
+
+fetch_systemd_boot() { # $1=dest
+  local dest="$1" dl="$SCRIPT_DIR/.build/dl" tmp
+  local rpm="$dl/systemd-boot-unsigned-262-3.fc45.aarch64.rpm"
+  command -v bsdtar >/dev/null || command -v rpm2cpio >/dev/null || die "缺 bsdtar(libarchive-tools) 或 rpm2cpio(rpm)"
+  command -v cpio >/dev/null || die "缺 cpio"
+  mkdir -p "$dl" "$(dirname "$dest")"
+  if [ ! -s "$rpm" ] || [ "$(sha256sum "$rpm" | cut -d' ' -f1)" != "$SD_BOOT_SHA256" ]; then
+    log "下载 systemd-boot-unsigned rpm（~128K）..."
+    curl -fL --retry 3 --connect-timeout 15 --max-time 300 -o "$rpm.part" "$SD_BOOT_URL" \
+      || die "下载 systemd-boot rpm 失败"
+    [ "$(sha256sum "$rpm.part" | cut -d' ' -f1)" = "$SD_BOOT_SHA256" ] || die "systemd-boot rpm sha256 不匹配"
+    mv -f "$rpm.part" "$rpm"
+  fi
+  tmp="$(mktemp -d "$dl/.sdboot.XXXXXX")"
+  if command -v bsdtar >/dev/null; then
+    bsdtar -xf "$rpm" -C "$tmp" || { rm -rf "$tmp"; die "解包 systemd-boot rpm 失败"; }
+  else
+    ( cd "$tmp" && rpm2cpio "$rpm" | cpio -idm --quiet ) || { rm -rf "$tmp"; die "解包 systemd-boot rpm 失败"; }
+  fi
+  cp -- "$tmp/usr/lib/systemd/boot/efi/systemd-bootaa64.efi" "$dest" \
+    || { rm -rf "$tmp"; die "提取 systemd-bootaa64.efi 失败"; }
+  rm -rf "$tmp"
+  log "systemd-boot → $dest（$(stat -c%s "$dest") bytes，sha256 校验通过）"
+}
 
 KERNEL=""
 INITRD=""
@@ -48,9 +83,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$KERNEL" ] && [ -n "$EFI" ] && [ -n "$OUT_DIR" ] || die "--kernel --efi --out-dir 必填"
+[ -n "$KERNEL" ] && [ -n "$OUT_DIR" ] || die "--kernel --out-dir 必填"
 [ -f "$KERNEL" ] || die "no kernel: $KERNEL"
-[ -f "$EFI" ] || die "no efi: $EFI"
+if [ -z "$EFI" ]; then
+  EFI="$SCRIPT_DIR/output/efi/BOOTAA64.EFI"
+fi
+[ -f "$EFI" ] || fetch_systemd_boot "$EFI"
 [ -s "$INITRD" ] || die "no/empty initrd: $INITRD"
 [ "$SIZE_MIB" -ge 320 ] || die "--size-mib 需 >= 320（4096 字节扇区 FAT32 的下限）"
 case "$PANEL" in csot|boe|both) ;; *) die "--panel 必须是 csot/boe/both" ;; esac
