@@ -83,9 +83,10 @@ build_one() { # $1=panel
 
   work="$(mktemp -d "$OUT_DIR/.esp-$panel.XXXXXX")"
   trap 'rm -rf -- "${work:-}"' RETURN
-  mkdir -p "$work/loader/entries" "$work/dtbs/qcom"
+  mkdir -p "$work/loader/entries" "$work/dtbs/qcom" "$work/EFI/systemd"
 
   cp -- "$EFI" "$work/BOOTAA64.EFI"
+  cp -- "$EFI" "$work/EFI/systemd/systemd-bootaa64.efi"
   cp -- "$KERNEL" "$work/vmlinuz"
   [ -n "$INITRD" ] && cp -- "$INITRD" "$work/initramfs.img"
   [ -n "$INITRD_FB" ] && cp -- "$INITRD_FB" "$work/initramfs-fallback.img"
@@ -106,8 +107,9 @@ build_one() { # $1=panel
   fi
 
   export MTOOLS_SKIP_CHECK=1
-  mmd -i "$img" ::/EFI ::/EFI/BOOT ::/loader ::/loader/entries ::/dtbs ::/dtbs/qcom || die "mmd 失败"
+  mmd -i "$img" ::/EFI ::/EFI/BOOT ::/EFI/systemd ::/loader ::/loader/entries ::/dtbs ::/dtbs/qcom || die "mmd 失败"
   mcopy -o -i "$img" "$work/BOOTAA64.EFI" ::/EFI/BOOT/BOOTAA64.EFI || die "mcopy EFI 失败"
+  mcopy -o -i "$img" "$work/EFI/systemd/systemd-bootaa64.efi" ::/EFI/systemd/systemd-bootaa64.efi || die "mcopy systemd EFI 失败"
   mcopy -o -i "$img" "$work/vmlinuz" ::/vmlinuz || die "mcopy kernel 失败"
   mcopy -o -i "$img" "$work/initramfs.img" ::/initramfs.img || die "mcopy initrd 失败"
   [ -n "$INITRD_FB" ] && mcopy -o -i "$img" "$work/initramfs-fallback.img" ::/initramfs-fallback.img
@@ -155,7 +157,7 @@ print("BPB ok: %d-byte sectors, FAT32, label=%s" % (bps, label))
 PY
 
   # 校验 3：mdir 确认 entry 引用的内核/initramfs/DTB 都真实存在于镜像内（仅当前面板）
-  for f in /EFI/BOOT/BOOTAA64.EFI /loader/loader.conf /vmlinuz /initramfs.img \
+  for f in /EFI/BOOT/BOOTAA64.EFI /EFI/systemd/systemd-bootaa64.efi /loader/loader.conf /vmlinuz /initramfs.img \
            "/dtbs/qcom/sm8250-xiaomi-elish-$panel.dtb" \
            "/loader/entries/fedora-elish-$panel.conf"; do
     mdir -i "$img" </dev/null "::${f}" >/dev/null 2>&1 || die "$img: ${f} 缺失或不可读"

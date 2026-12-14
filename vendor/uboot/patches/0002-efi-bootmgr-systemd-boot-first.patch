@@ -1,0 +1,77 @@
+--- a/lib/efi_loader/efi_bootmgr.c
++++ b/lib/efi_loader/efi_bootmgr.c
+@@ -235,10 +235,12 @@
+  *
+  * @dev:	pointer to the UCLASS_BLK or UCLASS_PARTITION udevice
+  * @loaded_dp:	pointer to default file device path
++ * @file_path:	fixed file path to search, or NULL for the UEFI fallback path
+  * Return:	status code
+  */
+ static efi_status_t search_default_file(struct udevice *dev,
+-					struct efi_device_path **loaded_dp)
++					struct efi_device_path **loaded_dp,
++					const char *file_path)
+ {
+ 	efi_status_t ret;
+ 	efi_handle_t handle;
+@@ -269,7 +271,14 @@
+ 	if (ret != EFI_SUCCESS)
+ 		return ret;
+ 
+-	full_path = expand_media_path(device_path);
++	if (file_path)
++		full_path = efi_dp_from_file(device_path, file_path);
++	else
++		full_path = expand_media_path(device_path);
++	if (!full_path) {
++		ret = EFI_OUT_OF_RESOURCES;
++		goto err;
++	}
+ 	ret = efi_dp_split_file_path(full_path, &dp, &fp);
+ 	if (ret != EFI_SUCCESS)
+ 		goto err;
+@@ -302,12 +311,18 @@
+ 	return ret;
+ }
+ 
++/* systemd-boot 独立路径：Windows bcdboot 不写这里，用于解耦 BOOTAA64.EFI 冲突 */
++#define SYSTEMD_EFI_PATH "/EFI/systemd/systemd-bootaa64.efi"
++
+ /**
+  * fill_default_file_path() - get fallback boot device path for block device
+  *
+  * Provide the device path to the fallback UEFI boot file, e.g.
+  * EFI/BOOT/BOOTAA64.EFI if that file exists on the block device @blk.
+  *
++ * The systemd-boot path (\EFI\systemd\systemd-bootaa64.efi) is tried first so
++ * Linux stays bootable after Windows bcdboot overwrites the fallback file.
++ *
+  * @blk:	pointer to the UCLASS_BLK udevice
+  * @dp:		pointer to store the fallback boot device path
+  * Return:	status code
+@@ -319,7 +334,11 @@
+ 	struct udevice *partition;
+ 
+ 	/* image that has no partition table but a file system */
+-	ret = search_default_file(blk, dp);
++	ret = search_default_file(blk, dp, SYSTEMD_EFI_PATH);
++	if (ret == EFI_SUCCESS)
++		return ret;
++
++	ret = search_default_file(blk, dp, NULL);
+ 	if (ret == EFI_SUCCESS)
+ 		return ret;
+ 
+@@ -331,7 +350,11 @@
+ 		if (id != UCLASS_PARTITION)
+ 			continue;
+ 
+-		ret = search_default_file(partition, dp);
++		ret = search_default_file(partition, dp, SYSTEMD_EFI_PATH);
++		if (ret == EFI_SUCCESS)
++			return ret;
++
++		ret = search_default_file(partition, dp, NULL);
+ 		if (ret == EFI_SUCCESS)
+ 			return ret;
+ 	}
