@@ -29,7 +29,7 @@ fedora-elish/
 │   ├── rootfs/             #   elish-* device services/scripts/UCM/dconf (former configs/rootfs)
 │   ├── patches/            #   local package patches for libssc / iio-sensor-proxy
 │   └── uboot/              #   U-Boot config fragment + patches + make-bootimg.py
-├── fragments/              # Fedora kernel config fragments (ext4 root / btrfs kept built-in / bluetooth / THP)
+├── fragments/              # Fedora kernel config fragments (ext4 root / btrfs kept built-in / landlock / bluetooth / THP)
 ├── configs/                # project-owned configs (anti-brick service elish-mark-boot.service)
 ├── docs/                   # documentation
 │   ├── Technical-Roadmap.md    #   overall technical blueprint (how, in what order)
@@ -145,22 +145,27 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 |-----------|-----------------|-----------------------|
 | Root filesystem | f2fs | ext4 (discard on) |
 | initramfs | mkinitcpio | dracut (module load ordering + early GPU firmware) |
-| Kernel | pmOS source + patches | same source + patches, with ext4/bluetooth/THP fragments (btrfs kept built-in) |
+| Kernel | pmOS source + patches | same source + patches, with ext4/landlock/bluetooth/THP fragments (btrfs kept built-in, f2fs removed) |
 | Package manager | pacman | dnf (LibreOffice and the stock kernel removed) |
 | A/B anti-brick | qbootctl | qbootctl (compiled & installed inside chroot) |
 | Sensor stack | libssc + iio-sensor-proxy + hexagonrpcd | same sources, built locally after installing deps via dnf |
 
 ---
 
-## 5. Current status (2026-12-13)
+## 5. Current status (2026-12-15)
 
 - ✅ Boot chain (U-Boot / ESP / rootfs) — all three artifacts build and are checksum-verified
-- ✅ Kernel (7 patches + ext4 + bluetooth + THP) compiles
-- ✅ rootfs customization: LibreOffice removed, qbootctl added, ext4 rootfs, firmware tree
-  injected, elish-* services injected, sensor local packages (libssc/iio-sensor-proxy/hexagonrpcd)
-  compiled & installed
+- ✅ Kernel (7 patches + ext4 built-in + bluetooth + THP; btrfs kept built-in, f2fs removed) compiles
+- ✅ Root filesystem migrated btrfs → ext4 (label `linux`, 1% reserved blocks, e2fsck clean)
+- ✅ rootfs customization: LibreOffice removed, qbootctl compiled (aarch64 ELF), ext4 rootfs,
+  firmware tree injected, elish-* services injected, sensor local packages (libssc /
+  iio-sensor-proxy / hexagonrpcd) compiled & installed; Arch-only files excluded on rsync
+- ✅ ESP: `rootfstype=ext4` in the loader entry, dual-path systemd-boot preserved
 - ✅ initramfs: panel module + early GPU firmware included, touch/remoteproc excluded
-- ⏳ First on-device flash pending (touch/bluetooth/Wi-Fi/sensors need real-device verification)
+- ✅ Release v20261215 published (7z integrity + sha256 manifest verified; flash.bat checksums synced)
+- 🟡 Landlock LSM fragment added (Flatpak sandbox hardening) — takes effect on next kernel rebuild
+- ⏳ schedplace (upstream's thread-placement daemon) not yet ported to Fedora
+- ⏳ First on-device flash pending (touch/bluetooth/Wi-Fi/sensors/audio need real-device verification)
 
 ---
 

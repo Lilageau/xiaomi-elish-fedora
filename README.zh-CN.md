@@ -28,7 +28,7 @@ fedora-elish/
 │   ├── rootfs/             #   elish-* 设备服务/脚本/UCM/dconf（原 configs/rootfs）
 │   ├── patches/            #   libssc / iio-sensor-proxy 的本地包补丁
 │   └── uboot/              #   U-Boot config fragment + 补丁 + make-bootimg.py
-├── fragments/              # Fedora 版内核 config fragment（ext4 根分区 / btrfs 保留内置/蓝牙补全/THP）
+├── fragments/              # Fedora 版内核 config fragment（ext4 根分区 / btrfs 保留内置 / landlock / 蓝牙补全 / THP）
 ├── configs/                # 本项目自有配置（防砖服务 elish-mark-boot.service）
 ├── docs/                   # 项目文档
 │   ├── 技术路线.md         #   整体技术方案蓝图（怎么做、按什么顺序）
@@ -142,21 +142,27 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 |------|--------------|-----------------|
 | 根文件系统 | f2fs | ext4（开 discard） |
 | initramfs | mkinitcpio | dracut（模块加载顺序 + GPU 早期固件） |
-| 内核 | pmOS 源码 + 补丁 | 同源码 + 补丁，换 ext4/蓝牙/THP fragment（btrfs 保留内置） |
+| 内核 | pmOS 源码 + 补丁 | 同源码 + 补丁，换 ext4/landlock/蓝牙/THP fragment（btrfs 保留内置、f2fs 移除） |
 | 包管理 | pacman | dnf（移除 LibreOffice、官方内核） |
 | A/B 防砖 | qbootctl | qbootctl（chroot 内编译安装） |
 | 传感器栈 | libssc + iio-sensor-proxy + hexagonrpcd | 同源，dnf 安装依赖后本地编译 |
 
 ---
 
-## 五、已知状态（2026-12-13）
+## 五、已知状态（2026-12-15）
 
 - ✅ 启动链（U-Boot / ESP / rootfs）三件产物可构建、已校验
-- ✅ 内核（7 补丁 + ext4 + 蓝牙补全 + THP）编译完成
-- ✅ rootfs 定制：移除 LibreOffice、加入 qbootctl、ext4 根分区、固件树注入、
-  elish-* 服务注入、传感器本地包（libssc/iio-sensor-proxy/hexagonrpcd）编译安装
+- ✅ 内核（7 补丁 + ext4 内置 + 蓝牙补全 + THP；btrfs 保留内置、f2fs 已移除）编译完成
+- ✅ 根文件系统 btrfs → ext4 迁移完成（卷标 `linux`、保留块 1%、e2fsck 干净）
+- ✅ rootfs 定制：移除 LibreOffice、qbootctl 编译成功（aarch64 ELF）、ext4 根分区、
+  固件树注入、elish-* 服务注入、传感器本地包（libssc/iio-sensor-proxy/hexagonrpcd）
+  编译安装；Arch 专属文件已由 rsync 排除
+- ✅ ESP：引导项 `rootfstype=ext4`、双路径 systemd-boot 保留
 - ✅ initramfs：含面板模块 + GPU 早期固件，排除触控/remoteproc
-- ⏳ 真机首刷验证（触摸/蓝牙/Wi-Fi/传感器等设备能力需真机确认）
+- ✅ 已发布 v20261215（7z 完整性 + sha256 清单校验；flash.bat 校验值已同步）
+- 🟡 Landlock LSM fragment 已补（Flatpak 沙箱加固）——下次重编内核生效
+- ⏳ schedplace（原项目线程放置守护进程）尚未移植到 Fedora
+- ⏳ 真机首刷验证（触摸/蓝牙/Wi-Fi/传感器/音频等设备能力需真机确认）
 
 ---
 
