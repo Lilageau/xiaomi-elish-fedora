@@ -164,7 +164,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ initramfs: panel module + early GPU firmware included, touch/remoteproc excluded
 - ✅ Release v20261215 published (7z integrity + sha256 manifest verified; flash.bat checksums synced)
 - 🟡 Landlock LSM fragment added (Flatpak sandbox hardening) — takes effect on next kernel rebuild
-- ⏳ schedplace (upstream's thread-placement daemon) not yet ported to Fedora
+- ✅ schedplace evaluated and deliberately skipped: pure UX tuning (thread placement); the kernel's EAS (ENERGY_MODEL/schedutil) already covers placement, non-essential
 - ⏳ First on-device flash pending (touch/bluetooth/Wi-Fi/sensors/audio need real-device verification)
 
 ---

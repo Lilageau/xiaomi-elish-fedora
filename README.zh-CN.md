@@ -161,7 +161,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ initramfs：含面板模块 + GPU 早期固件，排除触控/remoteproc
 - ✅ 已发布 v20261215（7z 完整性 + sha256 清单校验；flash.bat 校验值已同步）
 - 🟡 Landlock LSM fragment 已补（Flatpak 沙箱加固）——下次重编内核生效
-- ⏳ schedplace（原项目线程放置守护进程）尚未移植到 Fedora
+- ✅ schedplace 已评估、有意不移植：纯体验优化（线程放置微调），内核 EAS（ENERGY_MODEL/schedutil）已兜底，非必需
 - ⏳ 真机首刷验证（触摸/蓝牙/Wi-Fi/传感器/音频等设备能力需真机确认）
 
 ---
