@@ -10,9 +10,11 @@
 #   - 内核/initramfs/loader entry 使用 Fedora 命名
 #
 # 用法:
-#   build-esp.sh --kernel <Image> --initrd <file> --dtb-csot <file>
+#   build-esp.sh --kernel <Image> --initrd <file> --dtb-csot <file> --dtb-boe <file>
 #                --out-dir <dir> [--panel csot|boe|both] [--cmdline "..."]
 #                [--efi <BOOTAA64.EFI>]
+#   --dtb-csot / --dtb-boe 均必填：镜像内同时放两个面板的 DTB + 4 个 entry，
+#   仅 loader.conf default 随 --panel 变化（刷错面板仍可在 boot menu 救回）。
 #
 # --efi 可省略：缺省自动从 Fedora 仓库下载 systemd-boot-unsigned rpm 并提取
 # systemd-bootaa64.efi 到 output/efi/BOOTAA64.EFI（URL+sha256 固化，见 fetch_systemd_boot）。
@@ -132,17 +134,23 @@ build_one() { # $1=panel
   def="fedora-elish-$panel.conf"
   printf 'default %s\ntimeout 3\nconsole-mode max\neditor no\n' "$def" >"$work/loader/loader.conf"
 
-  # 分面板独立文件：只放当前面板的 DTB + entry。
-  # --panel both 时由外层分别调用 build_one csot / build_one boe，各自生成独立镜像。
-  dtb_var="DTB_$(echo "$panel" | tr 'a-z' 'A-Z')"
-  [ -f "${!dtb_var}" ] || die "缺 ${!dtb_var}"
-  cp -- "${!dtb_var}" "$work/dtbs/qcom/sm8250-xiaomi-elish-$panel.dtb"
-  write_entry "$work/loader/entries/fedora-elish-$panel.conf" \
-    "Fedora elish ($panel panel)" "/initramfs.img" "$panel"
-  if [ -n "$INITRD_FB" ]; then
-    write_entry "$work/loader/entries/fedora-elish-$panel-fallback.conf" \
-      "Fedora elish ($panel panel, fallback)" "/initramfs-fallback.img" "$panel"
-  fi
+  # 容错：无论面板，都放进 csot + boe 两个 DTB 和 4 个 entry（每面板 + fallback），
+  # 仅 loader.conf 的 default 指向当前面板。这样即使刷错面板（csot/boe 混淆），
+  # 镜像里仍有另一面板的 DTB + entry，可在 boot menu 手动选对应 entry 救回，
+  # 避免「镜像根本没有对应 DTB → 无法启动」。对齐原项目 make-esp-image.sh 的
+  # 「双 DTB + 4 entries」容错设计。
+  [ -f "$DTB_CSOT" ] || die "缺 DTB_CSOT: ${DTB_CSOT:-（未传 --dtb-csot）}"
+  [ -f "$DTB_BOE" ]  || die "缺 DTB_BOE: ${DTB_BOE:-（未传 --dtb-boe）}"
+  cp -- "$DTB_CSOT" "$work/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb"
+  cp -- "$DTB_BOE"  "$work/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb"
+  for p in csot boe; do
+    write_entry "$work/loader/entries/fedora-elish-$p.conf" \
+      "Fedora elish ($p panel)" "/initramfs.img" "$p"
+    if [ -n "$INITRD_FB" ]; then
+      write_entry "$work/loader/entries/fedora-elish-$p-fallback.conf" \
+        "Fedora elish ($p panel, fallback)" "/initramfs-fallback.img" "$p"
+    fi
+  done
 
   export MTOOLS_SKIP_CHECK=1
   mmd -i "$img" ::/EFI ::/EFI/BOOT ::/EFI/systemd ::/loader ::/loader/entries ::/dtbs ::/dtbs/qcom || die "mmd 失败"
@@ -194,13 +202,19 @@ if errs:
 print("BPB ok: %d-byte sectors, FAT32, label=%s" % (bps, label))
 PY
 
-  # 校验 3：mdir 确认 entry 引用的内核/initramfs/DTB 都真实存在于镜像内（仅当前面板）
+  # 校验 3：mdir 确认 entry 引用的内核/initramfs/DTB 都真实存在于镜像内（双 DTB + 4 entry）
   for f in /EFI/BOOT/BOOTAA64.EFI /EFI/systemd/systemd-bootaa64.efi /loader/loader.conf /vmlinuz /initramfs.img \
-           "/dtbs/qcom/sm8250-xiaomi-elish-$panel.dtb" \
-           "/loader/entries/fedora-elish-$panel.conf"; do
+           /dtbs/qcom/sm8250-xiaomi-elish-csot.dtb /dtbs/qcom/sm8250-xiaomi-elish-boe.dtb \
+           /loader/entries/fedora-elish-csot.conf /loader/entries/fedora-elish-boe.conf; do
     mdir -i "$img" </dev/null "::${f}" >/dev/null 2>&1 || die "$img: ${f} 缺失或不可读"
   done
-  log "mdir: 所有 loader 文件存在"
+  if [ -n "$INITRD_FB" ]; then
+    for f in /initramfs-fallback.img \
+             /loader/entries/fedora-elish-csot-fallback.conf /loader/entries/fedora-elish-boe-fallback.conf; do
+      mdir -i "$img" </dev/null "::${f}" >/dev/null 2>&1 || die "$img: ${f} 缺失或不可读"
+    done
+  fi
+  log "mdir: 所有 loader 文件存在（双面板容错）"
 
   ( cd "$OUT_DIR" && sha256sum "esp-$panel.img" >"esp-$panel.img.sha256" )
   log "esp-$panel.img $(stat -c%s "$img") bytes"

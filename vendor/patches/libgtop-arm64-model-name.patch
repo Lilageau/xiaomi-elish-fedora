@@ -1,0 +1,66 @@
+--- a/sysdeps/linux/sysinfo.c
++++ b/sysdeps/linux/sysinfo.c
+@@ -33,6 +33,54 @@
+ 
+ static glibtop_sysinfo sysinfo = { .flags = 0 };
+ 
++/* arm64 kernels print no "model name" or "Processor" line in /proc/cpuinfo, so
++ * consumers of this library (gnome-control-center's About page) render an empty
++ * processor field. util-linux already maps the MIDR part ids to a name, so take
++ * it from lscpu when cpuinfo does not carry one. */
++static void
++extend_sysinfo (glibtop *server)
++{
++	const char *key = "model name";
++	char *output = NULL;
++	gchar **lines;
++	gint exit_status = 1;
++	guint i;
++
++	(void) server;
++
++	if (!g_spawn_command_line_sync ("lscpu --parse=cpu,modelname",
++					&output, NULL, &exit_status, NULL) ||
++	    exit_status != 0 || output == NULL)
++		return;
++
++	lines = g_strsplit (output, "\n", 0);
++	for (i = 0; lines[i]; i++) {
++		gchar **fields;
++		glibtop_entry *cpuinfo;
++		guint cpu_num;
++
++		if (lines[i][0] == '#' || lines[i][0] == '\0')
++			continue;
++
++		fields = g_strsplit (lines[i], ",", 2);
++		if (g_strv_length (fields) == 2 && fields[1][0] != '\0') {
++			cpu_num = (guint) g_ascii_strtoull (fields[0], NULL, 0);
++			if (cpu_num < sysinfo.ncpu) {
++				cpuinfo = &sysinfo.cpuinfo[cpu_num];
++				if (g_hash_table_lookup (cpuinfo->values, key) == NULL) {
++					g_ptr_array_add (cpuinfo->labels, (gpointer) key);
++					g_hash_table_insert (cpuinfo->values,
++							     g_strdup (key),
++							     g_strdup (fields[1]));
++				}
++			}
++		}
++		g_strfreev (fields);
++	}
++	g_strfreev (lines);
++	g_free (output);
++}
++
+ static void
+ init_sysinfo (glibtop *server)
+ {
+@@ -101,6 +149,8 @@
+ 
+ 	g_strfreev(processors);
+ 
++	extend_sysinfo (server);
++
+ 	sysinfo.flags = _glibtop_sysdeps_sysinfo;
+ }
+ 

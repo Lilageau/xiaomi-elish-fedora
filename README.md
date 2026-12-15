@@ -167,7 +167,8 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ schedplace evaluated and deliberately skipped: pure UX tuning (thread placement); the kernel's EAS (ENERGY_MODEL/schedutil) already covers placement, non-essential
 - ✅ Anti-brick slot marking fixed: `elish-mark-boot` now passes slot _b explicitly (a no-arg `qbootctl` falls back to the GPT active bit and could mark Android's slot)
 - ✅ U-Boot patches 0003–0005 ported from upstream: console rotation (landscape boot menu), volume-key fix (PMIC pull-up + release flag), neutral SMBIOS model
-- 🟡 Known cosmetic issue: About page shows an empty Processor field on arm64 (libgtop reads only the x86 "model name"; needs a local libgtop rebuild to fix)
+- ✅ ESP: ships both panel DTB + 4 loader entries (csot/boe × normal/fallback), so flashing the wrong panel can still boot via the menu
+- ✅ libgtop arm64 model-name fix added (About page Processor field falls back to lscpu) — takes effect on next rootfs rebuild
 - ⏳ First on-device flash pending (touch/bluetooth/Wi-Fi/sensors/audio need real-device verification)
 
 ---

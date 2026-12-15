@@ -164,7 +164,8 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ schedplace 已评估、有意不移植：纯体验优化（线程放置微调），内核 EAS（ENERGY_MODEL/schedutil）已兜底，非必需
 - ✅ 防砖 slot 标记已修复：elish-mark-boot 显式传 slot _b（无参数 qbootctl 会回退 GPT active bit，可能标记到 Android 的 slot）
 - ✅ 从原项目移植 U-Boot 补丁 0003–0005：控制台旋转（横屏引导菜单）、音量键修复（PMIC 上拉 + release 标志）、SMBIOS 型号中性化
-- 🟡 已知外观问题：arm64 上「关于」页处理器一栏为空（libgtop 只读 x86 的 model name，需本地重编 libgtop 才能修）
+- ✅ ESP：同时放两个面板 DTB + 4 个引导项（csot/boe × 正常/回退），刷错面板也能在引导菜单选对应项救回
+- ✅ libgtop arm64 型号补丁已加（「关于」页处理器字段回退 lscpu 解析）——下次重编 rootfs 生效
 - ⏳ 真机首刷验证（触摸/蓝牙/Wi-Fi/传感器/音频等设备能力需真机确认）
 
 ---

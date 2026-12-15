@@ -319,8 +319,21 @@ fi
 [ "$(sha256sum "$QBOOTCTL_TB" | cut -d' ' -f1)" = "9dc68fdc00309dacedaf5077d83c673f531c4abce37a65453830455b8de8b67b" ] \
     || die "qbootctl 源码 sha256 不匹配"
 
+# libgtop 2.41.3（arm64 model name 补丁）
+# 官方 libgtop2 只读 x86 /proc/cpuinfo 的 "model name" 字段，arm64 无此字段 →
+# gnome-control-center 的 About 页处理器一栏为空。补丁在 cpuinfo 缺 model name
+# 时回退到 lscpu --parse=cpu,modelname。版本与 Fedora 45 官方包 2.41.3 对齐。
+LIBGTOP_TB="$LOCAL_SRC/libgtop-2.41.3.tar.xz"
+if [ ! -s "$LIBGTOP_TB" ]; then
+    curl -fL --retry 3 --connect-timeout 15 --max-time 180 -o "$LIBGTOP_TB" \
+        "https://download.gnome.org/sources/libgtop/2.41/libgtop-2.41.3.tar.xz" \
+        || die "下载 libgtop 源码失败"
+fi
+[ "$(sha256sum "$LIBGTOP_TB" | cut -d' ' -f1)" = "775676df958e2ea2452f7568f28b2ea581063d312773dd5c0b7624c1b9b2da8c" ] \
+    || die "libgtop 源码 sha256 不匹配"
+
 # 解压 + 打补丁（幂等：只在目标目录缺失时重建）
-log "解压并打补丁 libssc / iio-sensor-proxy / qbootctl"
+log "解压并打补丁 libssc / iio-sensor-proxy / qbootctl / libgtop"
 if [ ! -f "$TREE/root/build/libssc/meson.build" ]; then
     rm -rf "$TREE/root/build/libssc"
     # libssc orig tarball 顶层目录即 libssc/（无需 rename）
@@ -345,6 +358,12 @@ if [ ! -f "$TREE/root/build/qbootctl/meson.build" ]; then
     mkdir -p "$TREE/root/build/qbootctl"
     tar -xzf "$QBOOTCTL_TB" -C "$TREE/root/build/qbootctl" --strip-components=1 --no-same-owner
     [ -f "$TREE/root/build/qbootctl/meson.build" ] || die "qbootctl 源码解包异常"
+fi
+if [ ! -f "$TREE/root/build/libgtop-2.41.3/configure" ]; then
+    rm -rf "$TREE/root/build/libgtop-2.41.3"
+    tar -xJf "$LIBGTOP_TB" -C "$TREE/root/build"
+    [ -f "$TREE/root/build/libgtop-2.41.3/configure" ] || die "libgtop 解包目录异常"
+    patch -d "$TREE/root/build/libgtop-2.41.3" -p1 -i "$REPO/vendor/patches/libgtop-arm64-model-name.patch"
 fi
 log "本地包源码就绪"
 
@@ -469,6 +488,31 @@ if [ -d /root/build/qbootctl ]; then
     command -v qbootctl >/dev/null 2>&1 && echo 'OK: qbootctl' || echo 'WARN: qbootctl 缺失'
 else
     echo 'WARN: /root/build/qbootctl 不存在，跳过 qbootctl 编译（防砖 A/B 切换将不可用）'
+fi
+
+# --- 编译 libgtop（arm64 model name 补丁：About 页处理器型号）---
+#     官方 libgtop2 只读 x86 /proc/cpuinfo 的 "model name"，arm64 无此字段 →
+#     About 页处理器一栏为空。补丁在 cpuinfo 缺 model name 时回退 lscpu 解析。
+#     对齐 Fedora 官方 libgtop2 的构建依赖（glib2-devel + gobject-introspection-devel
+#     + gettext），--libdir=/usr/lib64 与官方安装布局一致。
+if [ -d /root/build/libgtop-2.41.3 ]; then
+    dnf -y install glib2-devel gobject-introspection-devel gettext >/dev/null 2>&1 || true
+    echo '--- 编译 libgtop（arm64 model name 补丁）---'
+    ( cd /root/build/libgtop-2.41.3 && \
+      ./configure --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc \
+                  --localstatedir=/var --disable-static --disable-gtk-doc --disable-nls \
+                  >/tmp/libgtop-configure.log 2>&1 && \
+      make -j"$(nproc)" >/tmp/libgtop-make.log 2>&1 && \
+      make install >/tmp/libgtop-install.log 2>&1 )
+    ldconfig
+    LGT_SO=$(find /usr/lib64 -maxdepth 1 -name 'libgtop-2.0.so.*' 2>/dev/null | head -1)
+    if [ -n "$LGT_SO" ] && strings "$LGT_SO" 2>/dev/null | grep -q 'lscpu --parse'; then
+        echo 'OK: libgtop（含 arm64 model name 补丁，About 页处理器型号可用）'
+    else
+        echo 'WARN: libgtop 补丁未生效（About 页处理器仍为空）'
+    fi
+else
+    echo 'WARN: /root/build/libgtop-2.41.3 不存在，跳过 libgtop 编译（About 页处理器为空）'
 fi
 
 # --- 生成 dracut initramfs（GPU 早期固件 + 模块加载顺序）---
