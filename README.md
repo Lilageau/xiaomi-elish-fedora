@@ -45,6 +45,15 @@ fedora-elish/
 
 ## 2. Prerequisites
 
+### tools/ (release binaries, git-ignored)
+
+`tools/` ships inside the release package and is intentionally **not** in git. You only need it to (a) repackage a release, or (b) flash from Windows — building the images alone does not require it.
+
+| File | How to obtain |
+|------|---------------|
+| `tools/windows/` (`adb.exe`, `fastboot.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `NOTICE.txt`, `source.properties`) | Google Android SDK platform-tools for Windows — download `platform-tools-latest-windows.zip` from [developer.android.com/tools/releases/platform-tools](https://developer.android.com/tools/releases/platform-tools), extract, and copy those files into `tools/windows/` |
+| `tools/parted` (aarch64 **static** parted 3.5, pushed to the tablet for manual partitioning) | no stable public download. Easiest: reuse `tools/parted` from the latest GitHub release package. Otherwise cross-compile GNU parted 3.5 statically for aarch64, or extract from renegade-project's `tools/parted.7z` ([link](https://renegade-project.tech/tools/parted.7z), may be geo/UA-blocked) |
+
 ### Common (all scripts)
 - Linux (x86_64 or aarch64), **root privileges** (loop devices / chroot / mounts)
 - `bash` `curl` `git` `rsync` `python3` `sha256sum` `tar` `gzip` `xz`

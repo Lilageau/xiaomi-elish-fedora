@@ -44,6 +44,15 @@ fedora-elish/
 
 ## 二、前置依赖
 
+### tools/（发布包二进制，git 忽略）
+
+`tools/` 随发布包分发，**有意不进 git**。只有「重新打包发布」或「在 Windows 上刷机」才需要它；仅编译镜像（内核/rootfs/esp）用不到。
+
+| 文件 | 获取方式 |
+|------|---------|
+| `tools/windows/`（`adb.exe`、`fastboot.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll`、`NOTICE.txt`、`source.properties`） | Google Android SDK platform-tools（Windows 版）——从 [developer.android.com/tools/releases/platform-tools](https://developer.android.com/tools/releases/platform-tools) 下载 `platform-tools-latest-windows.zip`，解压后把上述文件拷入 `tools/windows/` |
+| `tools/parted`（aarch64 **静态** parted 3.5，手动分区时推送到平板） | 无稳定公开下载源。最简做法：直接复用最新 GitHub release 包里的 `tools/parted`；否则用 GNU parted 3.5 源码做 aarch64 静态交叉编译，或从 renegade-project 的 `tools/parted.7z`（[链接](https://renegade-project.tech/tools/parted.7z)，可能被地域/UA 拦截）解压提取 |
+
 ### 通用（所有脚本）
 - Linux（x86_64 或 aarch64 均可），**root 权限**（loop 设备 / chroot / 挂载）
 - `bash` `curl` `git` `rsync` `python3` `sha256sum` `tar` `gzip` `xz`
