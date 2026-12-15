@@ -115,7 +115,7 @@ write_entry() { # $1=dest $2=title $3=initrd basename $4=panel
 }
 
 build_one() { # $1=panel
-  local panel="$1" img="$OUT_DIR/esp-$1.img" work def
+  local panel="$1" img="$OUT_DIR/esp-$1.img" work def ep
   log "构建 esp-$panel.img ($SIZE_MIB MiB)"
   rm -f -- "$img"
   truncate -s "$((SIZE_MIB * 1024 * 1024))" "$img"
@@ -225,7 +225,7 @@ PY
   mdir -i "$img" </dev/null "::/loader/entries/$default_entry" >/dev/null 2>&1 \
     || die "$img: default 指向不存在的 entry: $default_entry"
   for en in fedora-elish-csot fedora-elish-boe; do
-    panel=$(echo "$en" | grep -oE 'csot|boe')
+    ep=$(echo "$en" | grep -oE 'csot|boe')
     if [ -n "$INITRD_FB" ]; then
       names="$en $en-fallback"
     else
@@ -236,13 +236,13 @@ PY
         || die "$img: 读取 /loader/entries/$n.conf 失败"
       echo "$entry" | grep -q 'root=PARTLABEL=linux' || die "$img: $n.conf 缺 root=PARTLABEL=linux"
       echo "$entry" | grep -q 'rootfstype=ext4' || die "$img: $n.conf 缺 rootfstype=ext4"
-      echo "$entry" | grep -q "sm8250-xiaomi-elish-$panel.dtb" \
-        || die "$img: $n.conf 的 devicetree 与面板 $panel 不匹配"
+      echo "$entry" | grep -q "sm8250-xiaomi-elish-$ep.dtb" \
+        || die "$img: $n.conf 的 devicetree 与面板 $ep 不匹配"
     done
   done
   log "契约校验通过：default + root=PARTLABEL=linux + rootfstype=ext4 + 面板 DTB"
 
-  ( cd "$OUT_DIR" && sha256sum "esp-$panel.img" >"esp-$panel.img.sha256" )
+  ( cd "$OUT_DIR" && sha256sum "esp-$1.img" >"esp-$1.img.sha256" )
   log "esp-$panel.img $(stat -c%s "$img") bytes"
   rm -rf -- "$work"
   trap - RETURN
