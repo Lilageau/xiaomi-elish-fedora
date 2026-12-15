@@ -501,6 +501,12 @@ echo "initramfs 生成完成: $(ls -la /boot/initramfs* 2>/dev/null)"
 #     autocorr-*   是 LibreOffice 的自动更正数据（非 libreoffice 前缀，需单独删）
 dnf -y remove 'libreoffice*' 'autocorr-*'
 
+# --- 安装 mpv（对齐原项目：8bit DSI 面板看 HDR 视频靠 gpu-next/libplacebo tone mapping）---
+#     Fedora 官方源自带 mpv + libplacebo（HDR tone mapping 可用）；若需 H.264/HEVC
+#     硬件解码，真机上再补 rpmfusion 的 ffmpeg（本步不强制，失败仅提示不阻断构建）。
+dnf -y install mpv 2>/dev/null || true
+command -v mpv >/dev/null && echo 'OK: mpv' || echo 'WARN: mpv 缺失（本地视频播放不可用）'
+
 # --- 创建系统用户（systemd-sysusers，含 fastrpc：hexagonrpcd-sdsp 以 User=fastrpc 运行）---
 #     configs/rootfs 里的 usr/lib/sysusers.d/elish-fastrpc.conf 已随 4d 复制进来。
 systemd-sysusers 2>/dev/null || true
