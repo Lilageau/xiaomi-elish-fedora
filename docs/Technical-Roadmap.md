@@ -61,7 +61,7 @@ Stage 4 ESP image         ✅ esp-csot.img / esp-boe.img per panel (384 MiB each
 Stage 5 rootfs            ✅ LibreOffice removed + qbootctl compiled + ext4 rootfs
 Stage 6 firmware tree     ✅ novatek/sm8250/cirrus/hexagonfs injected into rootfs
 Stage 7 userspace services✅ elish-* scripts/services + sensor local packages injected into rootfs
-Stage 8 flash + verify    ✅ done (GNOME; touch / Wi-Fi / Bluetooth / camera / charging / suspend verified; audio / sensors / HDR pending)
+Stage 8 flash + verify    ✅ done (GNOME; touch / Wi-Fi / Bluetooth / camera / charging / suspend / audio verified; sensors / HDR pending)
 ```
 
 Dependencies: stages 2,3 → stage 4; stage 5 → stages 6,7; stages 1,4,7 → stage 8.
