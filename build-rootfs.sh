@@ -145,7 +145,7 @@ umount "$WORK/mnt"
 # ---------------------------------------------------------------------------
 # 4. 注入防砖服务（qbootctl 二进制在 chroot 内编译安装，见 GUEST 段）
 # ---------------------------------------------------------------------------
-log "安装防砖服务 elish-mark-boot.service（开机 qbootctl -m，可 disable/mask）"
+log "安装防砖服务 elish-mark-boot.service（开机跑 elish-mark-boot 脚本显式标记 slot _b，可 disable/mask）"
 install -D -m644 "$REPO/configs/rootfs/etc/systemd/system/elish-mark-boot.service" \
     "$TREE/etc/systemd/system/elish-mark-boot.service"
 

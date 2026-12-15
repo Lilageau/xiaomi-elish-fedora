@@ -1,0 +1,22 @@
+--- a/dts/upstream/src/arm64/qcom/sm8250-xiaomi-elish-csot.dts
++++ b/dts/upstream/src/arm64/qcom/sm8250-xiaomi-elish-csot.dts
+@@ -8,7 +8,7 @@
+ #include "sm8250-xiaomi-elish-common.dtsi"
+ 
+ / {
+-	model = "Xiaomi Mi Pad 5 Pro (CSOT)";
++	model = "Mi Pad 5 Pro";
+ 	compatible = "xiaomi,elish", "qcom,sm8250";
+ };
+ 
+--- a/dts/upstream/src/arm64/qcom/sm8250-xiaomi-elish-boe.dts
++++ b/dts/upstream/src/arm64/qcom/sm8250-xiaomi-elish-boe.dts
+@@ -8,7 +8,7 @@
+ #include "sm8250-xiaomi-elish-common.dtsi"
+ 
+ / {
+-	model = "Xiaomi Mi Pad 5 Pro (BOE)";
++	model = "Mi Pad 5 Pro";
+ 	compatible = "xiaomi,elish", "qcom,sm8250";
+ };
+ 

@@ -1,0 +1,13 @@
+--- a/dts/upstream/src/arm64/qcom/sm8250-xiaomi-elish-common.dtsi
++++ b/dts/upstream/src/arm64/qcom/sm8250-xiaomi-elish-common.dtsi
+@@ -46,6 +46,10 @@
+ 			height = <2560>;
+ 			stride = <(1600 * 4)>;
+ 			format = "a8r8g8b8";
++			/* The panel is mounted portrait; rotate the console and the
++			 * EFI framebuffer so a boot menu is readable in landscape.
++			 */
++			rot = <1>;
+ 		};
+ 	};
+ 

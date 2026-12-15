@@ -1,0 +1,79 @@
+--- a/drivers/gpio/qcom_pmic_gpio.c
++++ b/drivers/gpio/qcom_pmic_gpio.c
+@@ -57,6 +57,9 @@
+ 
+ #define REG_DIG_PULL_CTL       0x42
+ #define REG_DIG_PULL_NO_PU     0x5
++/* DIG_PULL_CTL values, same encoding as the Linux pinctrl-spmi-gpio driver */
++#define REG_DIG_PULL_PU_30     0x0
++#define REG_DIG_PULL_PD_30     0x4
+ 
+ #define REG_LV_MV_OUTPUT_CTL	0x44
+ #define REG_LV_MV_OUTPUT_CTL_MASK	0x80
+@@ -159,6 +162,27 @@
+ 	return qcom_gpio_set_direction(dev, offset, true, 0);
+ }
+ 
++/* A button on a PMIC GPIO has to be pulled up or down: an unpulled pad floats
++ * and a floating input reads back as an asserted (active-low) key, which makes
++ * the key look permanently pressed.
++ */
++static int qcom_gpio_set_flags(struct udevice *dev, unsigned int offset,
++			       ulong flags)
++{
++	struct qcom_pmic_gpio_data *plat = dev_get_plat(dev);
++	u32 gpio_base = plat->pid + REG_OFFSET(offset);
++	u32 val;
++
++	if (flags & GPIOD_PULL_UP)
++		val = REG_DIG_PULL_PU_30;
++	else if (flags & GPIOD_PULL_DOWN)
++		val = REG_DIG_PULL_PD_30;
++	else
++		return 0;	/* leave the pad's bias untouched */
++
++	return pmic_reg_write(plat->pmic, gpio_base + REG_DIG_PULL_CTL, val);
++}
++
+ static int qcom_gpio_direction_output(struct udevice *dev, unsigned offset,
+ 				      int value)
+ {
+@@ -255,6 +279,7 @@
+ 	.get_value		= qcom_gpio_get_value,
+ 	.set_value		= qcom_gpio_set_value,
+ 	.get_function		= qcom_gpio_get_function,
++	.set_flags		= qcom_gpio_set_flags,
+ 	.xlate			= qcom_gpio_xlate,
+ };
+ 
+--- a/drivers/button/button-gpio.c
++++ b/drivers/button/button-gpio.c
+@@ -55,7 +55,11 @@
+ 	if (!uc_plat->label)
+ 		return 0;
+ 
+-	ret = gpio_request_by_name(dev, "gpios", 0, &priv->gpio, GPIOD_IS_IN);
++	/* A key pin must never float: with no bias an active-low button reads
++	 * back as pressed from the first poll.
++	 */
++	ret = gpio_request_by_name(dev, "gpios", 0, &priv->gpio,
++				   GPIOD_IS_IN | GPIOD_PULL_UP);
+ 	if (ret || !dm_gpio_is_valid(&priv->gpio))
+ 		return ret;
+ 
+--- a/drivers/input/button_kbd.c
++++ b/drivers/input/button_kbd.c
+@@ -90,7 +90,12 @@
+ 		if (state_changed) {
+ 			debug("%s: %d\n", uc_plat->label, code);
+ 			priv->old_state[i] = state;
+-			input_add_keycode(input, code, state);
++			/* input_add_keycode() takes a *release* flag, but this is the
++			 * button state (1 while pressed). Passing it through marked every
++			 * press as a release and turned the matching release into a repeat
++			 * of the same keycode, so a GPIO key never reached the console.
++			 */
++			input_add_keycode(input, code, !state);
+ 		}
+ 		i++;
+ 	}

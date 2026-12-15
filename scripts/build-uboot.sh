@@ -35,7 +35,7 @@ FRAGMENT="${FRAGMENT:-$REPO_DIR/vendor/uboot/elish.config}"
 PATCH_DIR="${PATCH_DIR:-$REPO_DIR/vendor/uboot/patches}"
 # A payload without these patches is not the elish payload; the build stops
 # instead of producing an image from a silently emptied patch directory.
-REQUIRED_PATCHES="${REQUIRED_PATCHES:-0001-lib-rsa-openssl4-engine-stubs.patch 0002-efi-bootmgr-systemd-boot-first.patch}"
+REQUIRED_PATCHES="${REQUIRED_PATCHES:-0001-lib-rsa-openssl4-engine-stubs.patch 0002-efi-bootmgr-systemd-boot-first.patch 0003-elish-panel-neutral-smbios-model.patch 0004-elish-console-rotation.patch 0005-elish-volume-up-key.patch}"
 DTB_NAME="${DTB_NAME:-sm8250-xiaomi-elish-csot.dtb}"
 
 DL_DIR="${DL_DIR:-$ROOT_DIR/.build/dl}"

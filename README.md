@@ -165,6 +165,9 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ Release v20261215 published (7z integrity + sha256 manifest verified; flash.bat checksums synced)
 - 🟡 Landlock LSM fragment added (Flatpak sandbox hardening) — takes effect on next kernel rebuild
 - ✅ schedplace evaluated and deliberately skipped: pure UX tuning (thread placement); the kernel's EAS (ENERGY_MODEL/schedutil) already covers placement, non-essential
+- ✅ Anti-brick slot marking fixed: `elish-mark-boot` now passes slot _b explicitly (a no-arg `qbootctl` falls back to the GPT active bit and could mark Android's slot)
+- ✅ U-Boot patches 0003–0005 ported from upstream: console rotation (landscape boot menu), volume-key fix (PMIC pull-up + release flag), neutral SMBIOS model
+- 🟡 Known cosmetic issue: About page shows an empty Processor field on arm64 (libgtop reads only the x86 "model name"; needs a local libgtop rebuild to fix)
 - ⏳ First on-device flash pending (touch/bluetooth/Wi-Fi/sensors/audio need real-device verification)
 
 ---

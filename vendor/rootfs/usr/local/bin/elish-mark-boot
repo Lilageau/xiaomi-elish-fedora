@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# elish-mark-boot — 开机标记当前 A/B slot 启动成功，清零 ABL 的 retry counter。
+#
+# ABL 每次启动都会递减 active slot 的 retry counter，直到该 slot 被标记成功；
+# 递减到 0 时 ABL 判定该 slot 失败，设备落入 fastboot 且无可用 slot（变砖）。
+# 标记成功是一次性闩锁：ABL 的 PartitionTableUpdate 一旦看到 success bit 就
+# 跳过 retry 逻辑，counter 无需再恢复。
+#
+# 本设备只有 boot_b 会被写入（slot A 保留给 Android），Linux 一旦跑起来就说明
+# ABL 是从 slot _b 启动的。这里必须显式传 slot：
+#   qbootctl 无参数形式会先从 /proc/cmdline 解析 slot，而本引导链的 cmdline
+#   并不含 slot_suffix，于是回退到 GPT active bit —— 可能标记到 Android 的 slot。
+set -euo pipefail
+
+QBOOTCTL=${QBOOTCTL:-/usr/local/bin/qbootctl}
+SLOT=1
+
+[ -x "$QBOOTCTL" ] || { echo "elish-mark-boot: $QBOOTCTL is missing" >&2; exit 1; }
+
+# 读取失败绝不能误判为「已成功」：这个单元的全部意义就是确保写入真的发生。
+out=$("$QBOOTCTL" -n "$SLOT" 2>&1) || {
+    echo "elish-mark-boot: cannot read the slot state: $out" >&2
+    exit 1
+}
+
+case "$out" in
+    *"is not marked successful"*)
+        "$QBOOTCTL" -m "$SLOT"
+        ;;
+    *"is marked successful"*)
+        echo "elish-mark-boot: slot _b is already marked successful"
+        ;;
+    *)
+        echo "elish-mark-boot: unexpected qbootctl output: $out" >&2
+        exit 1
+        ;;
+esac
