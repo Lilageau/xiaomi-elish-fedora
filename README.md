@@ -173,7 +173,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ initramfs cleanup: dracut output's leftover `/boot` initramfs (~88 MiB) removed from the image
 - ✅ ESP contract check: default entry present + every entry carries `root=PARTLABEL=linux` + `rootfstype=ext4` + matching panel DTB
 - ✅ mpv HDR config moved to system-wide `/etc/mpv/mpv.conf` (no longer dropped by the `home/` rsync exclude)
-- ⏳ First on-device flash pending (touch/bluetooth/Wi-Fi/sensors/audio need real-device verification)
+- ✅ First on-device flash verified (2026-12-15): boots to GNOME desktop, touch / Wi-Fi / Bluetooth all working — sensors / audio / camera still to confirm
 
 ---
 

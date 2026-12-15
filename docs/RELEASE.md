@@ -1,6 +1,6 @@
 Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstation (ext4 + GNOME)**, keeping Android dual-boot.
 
-> ⚠️ First on-device release: the boot chain passes static checks, but touch / bluetooth / Wi-Fi / sensors / audio still need real-device verification.
+> ✅ Verified on-device (2026-12-15): boots to GNOME desktop, touch / Wi-Fi / Bluetooth working. Sensors / audio / camera still to confirm.
 
 ## Highlights
 
@@ -64,7 +64,7 @@ Rebuildable on any Linux machine — see `README.md` and the `build-*.sh` script
 
 ## 简体中文
 
-把小米平板 5 Pro（elish，骁龙 870）刷成 **Fedora 45 Workstation（ext4 + GNOME）**，保留 Android 双启动。首次真机刷写版本：触摸 / 蓝牙 / Wi-Fi / 传感器 / 音频等设备能力需真机逐项实测。
+把小米平板 5 Pro（elish，骁龙 870）刷成 **Fedora 45 Workstation（ext4 + GNOME）**，保留 Android 双启动。已于 2026-12-15 真机验证：正常进入 GNOME 桌面，触摸 / Wi-Fi / 蓝牙均正常；传感器 / 音频 / 相机待确认。
 
 **20261215 更新**：根文件系统由 btrfs 迁移为 ext4。btrfs 小写入 + fsync 的写放大在闪存上可达 20–32×，而 ext4 小写入约 4×、大写入约 1×，可明显降低 NAND 磨损、延长闪存寿命，且 `fstrim`/discard 支持完善。ext4 保留块由 5% 降为 1%（`mkfs.ext4 -m 1`），esp 引导参数改为 `rootfstype=ext4`。移除遗留的 f2fs 模块，btrfs 仍内置（=y）仅作回退保险。首次启动由 `x-systemd.growfs` 在线 `resize2fs` 自动扩容。本版为**重新发布（覆盖早前 1215 构建）**：内核、rootfs、esp、u-boot 全部重编，此前待生效的修复全部并入——U-Boot 补丁 0002（systemd-boot 优先：独立路径 `\EFI\systemd\systemd-bootaa64.efi` 优先 + 规范路径回退，兼容 WOA 三启动）与 0003–0005（横屏引导菜单、音量键修复、SMBIOS 型号中性化）、防砖 slot 显式标记 `_b`、Landlock LSM（`CONFIG_SECURITY_LANDLOCK=y`）、libgtop arm64 型号回退 lscpu、ESP 双面板容错 + 契约校验、mpv HDR 系统级配置、initramfs 残留清理。
 
