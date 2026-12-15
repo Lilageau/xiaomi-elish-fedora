@@ -4,12 +4,12 @@
 
 Ports the Xiaomi Pad 5 Pro (codename `elish`, Qualcomm SM8250) from the Arch Linux ARM setup
 of the upstream project [Magma-71453/xiaomi-mipad5pro-archlinuxarm](https://github.com/Magma-71453/xiaomi-mipad5pro-archlinuxarm)
-to **Fedora 45 Workstation + btrfs + GNOME**.
+to **Fedora 45 Workstation + ext4 + GNOME**.
 
 Boot chain (same U-Boot/ESP approach as the latest upstream):
 
 ```
-ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(btrfs Fedora root)
+ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4 Fedora root)
 ```
 
 ---
@@ -29,7 +29,7 @@ fedora-elish/
 │   ├── rootfs/             #   elish-* device services/scripts/UCM/dconf (former configs/rootfs)
 │   ├── patches/            #   local package patches for libssc / iio-sensor-proxy
 │   └── uboot/              #   U-Boot config fragment + patches + make-bootimg.py
-├── fragments/              # Fedora kernel config fragments (btrfs built-in / bluetooth / THP)
+├── fragments/              # Fedora kernel config fragments (ext4 root / btrfs kept built-in / bluetooth / THP)
 ├── configs/                # project-owned configs (anti-brick service elish-mark-boot.service)
 ├── docs/                   # documentation
 │   ├── Technical-Roadmap.md    #   overall technical blueprint (how, in what order)
@@ -54,7 +54,7 @@ fedora-elish/
 
 ### build-rootfs.sh (chroot + qemu user mode)
 - `qemu-aarch64-static` (with binfmt_misc registered)
-- `losetup` `kpartx` `mount` `btrfs` `mkfs.btrfs` `depmod` (kmod package) `xz`
+- `losetup` `kpartx` `mount` `btrfs` `mkfs.ext4` `depmod` (kmod package) `xz`
 - kernel module injection uses `tar --zstd` (zstd support)
 
 ### build-esp.sh
@@ -101,7 +101,7 @@ The three flashing artifacts come together as:
 |----------|------------------|---------|
 | `output/uboot/u-boot.img` | `boot_b` | U-Boot (first stage of the A/B boot chain) |
 | `output/esp/esp-csot.img` / `esp-boe.img` | `esp` | systemd-boot + kernel + initramfs + DTB (pick one per panel) |
-| `output/rootfs/rootfs.img` | `linux` | Fedora btrfs root partition |
+| `output/rootfs/rootfs.img` | `linux` | Fedora ext4 root partition |
 
 Flashing and on-device verification: see `docs/Installation-Guide.md` (manual partitioning + Windows one-click flash).
 
@@ -134,9 +134,9 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 
 | Dimension | Upstream (Arch) | This project (Fedora) |
 |-----------|-----------------|-----------------------|
-| Root filesystem | f2fs | btrfs (flattened subvolumes, transparent compression off, discard on) |
+| Root filesystem | f2fs | ext4 (discard on) |
 | initramfs | mkinitcpio | dracut (module load ordering + early GPU firmware) |
-| Kernel | pmOS source + patches | same source + patches, with btrfs/bluetooth/THP fragments |
+| Kernel | pmOS source + patches | same source + patches, with ext4/bluetooth/THP fragments (btrfs kept built-in) |
 | Package manager | pacman | dnf (LibreOffice and the stock kernel removed) |
 | A/B anti-brick | qbootctl | qbootctl (compiled & installed inside chroot) |
 | Sensor stack | libssc + iio-sensor-proxy + hexagonrpcd | same sources, built locally after installing deps via dnf |
@@ -146,8 +146,8 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 ## 5. Current status (2026-12-13)
 
 - ✅ Boot chain (U-Boot / ESP / rootfs) — all three artifacts build and are checksum-verified
-- ✅ Kernel (7 patches + btrfs + bluetooth + THP) compiles
-- ✅ rootfs customization: LibreOffice removed, qbootctl added, btrfs flattened, firmware tree
+- ✅ Kernel (7 patches + ext4 + bluetooth + THP) compiles
+- ✅ rootfs customization: LibreOffice removed, qbootctl added, ext4 rootfs, firmware tree
   injected, elish-* services injected, sensor local packages (libssc/iio-sensor-proxy/hexagonrpcd)
   compiled & installed
 - ✅ initramfs: panel module + early GPU firmware included, touch/remoteproc excluded

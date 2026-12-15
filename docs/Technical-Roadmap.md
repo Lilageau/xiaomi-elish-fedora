@@ -15,8 +15,8 @@
 | Dimension | Goal |
 |-----------|------|
 | System | Fedora 45 Workstation (aarch64), GNOME, Chinese locale, Asia/Shanghai timezone, no pre-created user |
-| Root filesystem | btrfs (no subvolumes, transparent compression off), first-boot grow via x-systemd.growfs |
-| Kernel | pmOS sm8250-7.2.0 (LLVM build) + 7 device patches + bluetooth + btrfs built-in + EFI stub |
+| Root filesystem | ext4, first-boot grow via x-systemd.growfs |
+| Kernel | pmOS sm8250-7.2.0 (LLVM build) + 7 device patches + bluetooth + ext4 built-in + EFI stub (btrfs kept built-in) |
 | Boot chain | new U-Boot/ESP chain (see §2), fixing the old chain's "dnf kernel update doesn't take effect" problem |
 | Device capabilities | touch, bluetooth, Wi-Fi, speakers/mic, sensors/auto-rotate, camera, HDR, fast charging all working |
 
@@ -37,7 +37,7 @@ esp partition  (FAT32, 4096-byte sectors)
    ├─ initramfs.img              ← dracut output (with early GPU firmware)
    └─ dtbs/qcom/sm8250-xiaomi-elish-{csot,boe}.dtb
    ▼
-linux partition  ── btrfs Fedora root (PARTLABEL=linux)
+linux partition  ── ext4 Fedora root (PARTLABEL=linux)
 ```
 
 **Key difference from the old chain**: the old chain packed kernel+DTB+initramfs into `boot_b`'s
@@ -55,10 +55,10 @@ flash the one matching your panel — no boot-menu switching needed.
 
 ```
 Stage 1 boot chain        ✅ U-Boot build (u-boot.img → boot_b)
-Stage 2 kernel            ✅ build (7 patches + btrfs + bluetooth + EFI stub)
+Stage 2 kernel            ✅ build (7 patches + ext4 + bluetooth + EFI stub)
 Stage 3 initramfs         ✅ dracut (GPU firmware + panel module + omit_drivers + gzip)
 Stage 4 ESP image         ✅ esp-csot.img / esp-boe.img per panel (384 MiB each)
-Stage 5 rootfs            ✅ LibreOffice removed + qbootctl compiled + btrfs flattened
+Stage 5 rootfs            ✅ LibreOffice removed + qbootctl compiled + ext4 rootfs
 Stage 6 firmware tree     ✅ novatek/sm8250/cirrus/hexagonfs injected into rootfs
 Stage 7 userspace services✅ elish-* scripts/services + sensor local packages injected into rootfs
 Stage 8 flash + verify    ⬜ pending (three artifacts ready, awaiting first on-device flash)
@@ -84,7 +84,7 @@ Reuses the pmOS kernel source + 7 patches + base config, swapping in the fragmen
 |-------|-------|
 | Source | linux-sm8250-7.2.0_git20261010 (sha512 pinned) |
 | 7 patches | vendor/kernel/patches/: TDM speaker, mic ADC, rear camera, depth-sensor detach, HDR, PQ tone-map, panel clock |
-| fragment 50-btrfs-builtin | CONFIG_BTRFS_FS=y (root partition built in) |
+| fragment 50-btrfs-builtin | CONFIG_BTRFS_FS=y kept built-in (fallback); root is ext4 (base config =y); f2fs removed |
 | fragment 60-bluetooth-full | adds RFCOMM/BNEP/HIDP/MSFTEXT/AOSPEXT |
 | fragment 70-thp-madvise | desktop interaction latency tuning |
 | EFI stub | base config already has CONFIG_EFI_STUB=y |
@@ -123,7 +123,7 @@ Output: output/initramfs/initramfs-7.2.0.img (87 MB gzip).
 ### Stage 4: ESP image
 
 - Script: build-esp.sh, 384 MiB, 4096-byte-sector FAT32 (UFS logical block requirement)
-- Embedded cmdline: quiet rootwait root=PARTLABEL=linux rootfstype=btrfs console=tty0
+- Embedded cmdline: quiet rootwait root=PARTLABEL=linux rootfstype=ext4 console=tty0
   loglevel=4 systemd.gpt_auto=no cma=256M
 - Output: esp-csot.img and esp-boe.img per panel (--panel csot|boe|both),
   passing BPB check + fsck.fat + mdir triple verification
@@ -132,8 +132,8 @@ Output: output/initramfs/initramfs-7.2.0.img (87 MB gzip).
 
 ### Stage 5: rootfs
 
-- Script: build-rootfs.sh, Fedora raw → btrfs rootfs.img (PARTLABEL=linux)
-- Customization: btrfs subvolumes flattened, LibreOffice removed, qbootctl compiled & installed,
+- Script: build-rootfs.sh, Fedora raw → ext4 rootfs.img (PARTLABEL=linux)
+- Customization: ext4 rootfs, LibreOffice removed, qbootctl compiled & installed,
   Fedora stock kernel removed, fstab keeps only PARTLABEL=linux /, Asia/Shanghai timezone,
   zh_CN.UTF-8 locale, hostname elish, GDM enabled, device services enabled, modules.dep completed
 - Output: output/rootfs/rootfs.img (9.27 GB)

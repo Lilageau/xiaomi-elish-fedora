@@ -3,7 +3,7 @@
 # build-kernel.sh — Fedora 版内核构建（xiaomi-elish / SM8250）
 #
 # 复用原项目 Magma-71453/xiaomi-mipad5pro-archlinuxarm 的 pmOS 内核源码、
-# 7 个补丁和基础 config，仅替换 fragments（btrfs builtin + 蓝牙补全 + THP），
+# 7 个补丁和基础 config，仅替换 fragments（ext4 根分区 / btrfs 保留内置 / f2fs 移除 + 蓝牙补全 + THP），
 # 跳过 Arch 专属的 headers 导出和 pacman 打包。
 #
 # 产物: output/kernel/{Image, Image.gz, dtbs/qcom/*.dtb, modules.tar.zst, config-fedora, SHA256SUMS}
@@ -119,8 +119,8 @@ configure() {
       "$CFG_IN" "${frags[@]}" ) >"$BUILD_DIR/config-merge.log" 2>&1 || die "merge_config failed"
   make -C "$SRC_DIR" O="$OBJ_DIR" ARCH="$ARCH" LLVM=1 olddefconfig >"$BUILD_DIR/config.log" 2>&1 || die "olddefconfig failed"
   [ -f "$OBJ_DIR/.config" ] || die "olddefconfig produced no .config"
-  grep -qx 'CONFIG_BTRFS_FS=y' "$OBJ_DIR/.config" || die "CONFIG_BTRFS_FS 不是 =y（btrfs 必须内置）"
-  log "config ready: $(grep -c '=y$' "$OBJ_DIR/.config") =y symbols, BTRFS=y, EFI_STUB=$(grep -c '^CONFIG_EFI_STUB=y$' "$OBJ_DIR/.config")"
+  grep -qx 'CONFIG_EXT4_FS=y' "$OBJ_DIR/.config" || die "CONFIG_EXT4_FS 不是 =y（ext4 必须内置）"
+  log "config ready: $(grep -c '=y$' "$OBJ_DIR/.config") =y symbols, EXT4=y, EFI_STUB=$(grep -c '^CONFIG_EFI_STUB=y$' "$OBJ_DIR/.config")"
 }
 
 build_kernel() {

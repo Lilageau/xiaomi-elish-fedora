@@ -3,10 +3,10 @@
 # build-rootfs.sh — 构建 xiaomi-elish 的 Fedora 45 rootfs 镜像
 #
 #   以 Fedora 45 Workstation (aarch64) raw 镜像为底，产出可刷入 `linux`
-#   分区（PARTLABEL=linux）的 btrfs rootfs.img。
+#   分区（PARTLABEL=linux）的 ext4 rootfs.img。
 #
 #   关键定制（区别于原版 Fedora raw 镜像）：
-#     1. 文件系统：保留 btrfs，但打平子卷（root+var 合并），关闭透明压缩
+#     1. 文件系统：btrfs → ext4（关闭透明压缩）
 #     2. 移除 LibreOffice 及其全部组件（libreoffice* / autocorr-*）
 #     3. 加入 qbootctl（A/B slot 切换工具，装到 /usr/local/bin/qbootctl）
 #     4. 移除 Fedora 官方内核，改用自定义 7.2.0 内核模块
@@ -57,7 +57,7 @@ need() { command -v "$1" >/dev/null 2>&1 || die "missing tool: $1"; }
 # ---------------------------------------------------------------------------
 # 0. 前置检查
 # ---------------------------------------------------------------------------
-for t in xz losetup kpartx mount btrfs mkfs.btrfs qemu-aarch64-static chroot rsync; do
+for t in xz losetup kpartx mount btrfs mkfs.ext4 qemu-aarch64-static chroot rsync; do
     need "$t"
 done
 [ "$(id -u)" -eq 0 ] || die "需要 root 权限（loop 设备 / chroot）"
@@ -187,7 +187,7 @@ if [ -f "$KCONFIG_SRC" ]; then
     install -m644 "$KCONFIG_SRC" "$TREE/lib/modules/$KREL/config"
     log "内核 config 已安装: /lib/modules/$KREL/config"
 else
-    log "WARN: 未找到 $KCONFIG_SRC，跳过 config 安装（不影响首刷：btrfs/EFI stub 均内建 =y）"
+    log "WARN: 未找到 $KCONFIG_SRC，跳过 config 安装（不影响首刷：ext4/EFI stub 均内建 =y）"
 fi
 
 # ---------------------------------------------------------------------------
@@ -394,10 +394,20 @@ chroot "$TREE" /usr/bin/env -i PATH=/usr/bin:/usr/sbin:/bin:/sbin \
     HOME=/root TERM=xterm /bin/bash -e <<'GUEST'
 set -e
 
-# --- fstab：根分区 = PARTLABEL=linux / btrfs，关透明压缩，首启扩容 ---
+# --- fstab：根分区 = PARTLABEL=linux / ext4，首启扩容 ---
 # fstab 整个覆盖：只保留 PARTLABEL=linux /，天然清除 /boot、/boot/efi 残留项
 cat > /etc/fstab <<'EOF'
-PARTLABEL=linux / btrfs rw,relatime,x-systemd.growfs 0 1
+PARTLABEL=linux / ext4 rw,relatime,x-systemd.growfs 0 1
+EOF
+
+# --- dnf 网络超时保护（沙箱透明代理对个别镜像会挂起连接，防 dnf 无限等待）---
+cat > /etc/dnf/dnf.conf <<'EOF'
+# see `man dnf.conf` for defaults and possible options
+
+[main]
+timeout=30
+minrate=1000
+retries=3
 EOF
 
 # --- 基础配置 ---
@@ -462,7 +472,7 @@ else
 fi
 
 # --- 生成 dracut initramfs（GPU 早期固件 + 模块加载顺序）---
-#   msm / ufs_qcom / btrfs 均已内置 =y，initramfs 只需：
+#   msm / ufs_qcom / ext4 均已内置 =y，initramfs 只需：
 #     add_drivers   面板 panel-novatek-nt36523 早期加载（DRM 早期 probe 需 GPU 固件）
 #     install_items GPU 固件 a650_gmu.bin / a650_sqe.fw / a650_zap.mbn
 #     omit_drivers  触控 nt36523_ts + remoteproc qcom_q6v5_pas 延后到 root 挂载后，
@@ -533,7 +543,7 @@ for u in systemd-networkd.service systemd-networkd.socket \
          systemd-time-wait-sync.service systemd-firstboot.service; do
     ln -sfn /dev/null "$UNIT/$u"
 done
-# 撤销原项目 f2fs 时代的 fstrim.timer mask：btrfs 需要定期 discard 维持 UFS 写入性能
+# 撤销原项目 f2fs 时代的 fstrim.timer mask：ext4 需要定期 discard 维持 UFS 写入性能
 rm -f "$UNIT/fstrim.timer"
 
 # --- 编译桌面缓存（gschemas + dconf，对齐原项目 compile_desktop_caches）---
@@ -628,7 +638,7 @@ PYEOF
 
 
 # ---------------------------------------------------------------------------
-# 6. 打包 btrfs 镜像（mkfs.btrfs + 复制，避免 sload 的稀疏问题）
+# 6. 打包 ext4 镜像（mkfs.ext4 + 复制）
 # ---------------------------------------------------------------------------
 ROOTFS_IMG="$OUT_DIR/$ROOTFS_IMG_NAME"
 # 树内容大小 + 约 30% 余量，最小 8G
@@ -639,11 +649,11 @@ log "镜像大小: ${IMG_SIZE}M（树内容 ${TREE_SIZE}M）"
 
 rm -f "$ROOTFS_IMG"
 truncate -s "${IMG_SIZE}M" "$ROOTFS_IMG"
-mkfs.btrfs -f -L "$ROOTFS_LABEL" "$ROOTFS_IMG" >/dev/null
+mkfs.ext4 -F -m 1 -L "$ROOTFS_LABEL" "$ROOTFS_IMG" >/dev/null
 
 mkdir -p "$WORK/img-mnt"
 mount -o loop "$ROOTFS_IMG" "$WORK/img-mnt"
-log "写入 btrfs 镜像内容..."
+log "写入 ext4 镜像内容..."
 rsync -a --info=progress2 "$TREE/" "$WORK/img-mnt/"
 umount "$WORK/img-mnt"
 

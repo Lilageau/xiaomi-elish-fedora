@@ -1,12 +1,12 @@
-Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstation (btrfs + GNOME)**, keeping Android dual-boot.
+Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstation (ext4 + GNOME)**, keeping Android dual-boot.
 
 > ⚠️ First on-device release: the boot chain passes static checks, but touch / bluetooth / Wi-Fi / sensors / audio still need real-device verification.
 
 ## Highlights
 
-- Boot chain: `ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(btrfs)`
-- Kernel: Linux 7.2.0 (pmOS source + 7 device patches + btrfs built-in + bluetooth + EFI stub)
-- Root filesystem: btrfs (flattened, transparent compression off, first-boot auto-grow)
+- Boot chain: `ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4)`
+- Kernel: Linux 7.2.0 (pmOS source + 7 device patches + ext4 built-in + bluetooth + EFI stub, btrfs kept built-in)
+- Root filesystem: ext4 (first-boot auto-grow)
 - Dual-boot: slot A = Android fallback, slot B = Linux; auto rollback on boot failure
 
 ## What's new in 20261214
@@ -54,12 +54,12 @@ Rebuildable on any Linux machine — see `README.md` and the `build-*.sh` script
 
 ## 简体中文
 
-把小米平板 5 Pro（elish，骁龙 870）刷成 **Fedora 45 Workstation（btrfs + GNOME）**，保留 Android 双启动。首次真机刷写版本：触摸 / 蓝牙 / Wi-Fi / 传感器 / 音频等设备能力需真机逐项实测。
+把小米平板 5 Pro（elish，骁龙 870）刷成 **Fedora 45 Workstation（ext4 + GNOME）**，保留 Android 双启动。首次真机刷写版本：触摸 / 蓝牙 / Wi-Fi / 传感器 / 音频等设备能力需真机逐项实测。
 
 **20261214 更新**：引导链加固（三系统准备）——systemd-boot 现同时放在独立路径 `\EFI\systemd\systemd-bootaa64.efi`，U-Boot 优先从该路径加载，找不到再回退标准路径 `\EFI\BOOT\BOOTAA64.EFI`。这样将来装 Windows-on-ARM（bcdboot 会覆盖标准路径）后，Linux 仍可正常启动。U-Boot 新增补丁 `0002-efi-bootmgr-systemd-boot-first.patch`，esp 镜像与 `u-boot.img` 已重编，`rootfs.img` 与 20261213 版一致。
 
-- 启动链：`ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(btrfs)`
-- 内核：Linux 7.2.0（pmOS 源码 + 7 设备补丁 + btrfs 内置 + 蓝牙 + EFI stub）
+- 启动链：`ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4)`
+- 内核：Linux 7.2.0（pmOS 源码 + 7 设备补丁 + ext4 内置 + 蓝牙 + EFI stub，btrfs 保留内置）
 - 双启动：slot A = Android 兜底，slot B = Linux，启动失败自动回退
 
 压缩包为 7-Zip 原生分卷，两卷放同目录、解压 `.001` 自动连续解压。安装三步：分区（Recovery 里用 `tools/parted` 从 userdata 切出 esp + linux）→ 刷机（Windows 双击 `scripts/flash.bat`）→ 启动（`fastboot set_active b` 进 Linux）。完整教程见 `docs/安装指南.md`。许可证：**GPL-2.0**。

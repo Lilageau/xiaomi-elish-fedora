@@ -3,12 +3,12 @@
 [English](README.md) | **简体中文**
 
 把小米平板 5 Pro（代号 elish，高通 SM8250）从原项目 [Magma-71453/xiaomi-mipad5pro-archlinuxarm](https://github.com/Magma-71453/xiaomi-mipad5pro-archlinuxarm)
-的 Arch Linux ARM 方案，改造为 **Fedora 45 Workstation + btrfs + GNOME**。
+的 Arch Linux ARM 方案，改造为 **Fedora 45 Workstation + ext4 + GNOME**。
 
 启动链（与原项目最新版 U-Boot/ESP 方案一致）：
 
 ```
-ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(btrfs Fedora 根分区)
+ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4 Fedora 根分区)
 ```
 
 ---
@@ -28,7 +28,7 @@ fedora-elish/
 │   ├── rootfs/             #   elish-* 设备服务/脚本/UCM/dconf（原 configs/rootfs）
 │   ├── patches/            #   libssc / iio-sensor-proxy 的本地包补丁
 │   └── uboot/              #   U-Boot config fragment + 补丁 + make-bootimg.py
-├── fragments/              # Fedora 版内核 config fragment（btrfs 内置/蓝牙补全/THP）
+├── fragments/              # Fedora 版内核 config fragment（ext4 根分区 / btrfs 保留内置/蓝牙补全/THP）
 ├── configs/                # 本项目自有配置（防砖服务 elish-mark-boot.service）
 ├── docs/                   # 项目文档
 │   ├── 技术路线.md         #   整体技术方案蓝图（怎么做、按什么顺序）
@@ -53,7 +53,7 @@ fedora-elish/
 
 ### build-rootfs.sh（chroot + qemu 用户态）
 - `qemu-aarch64-static`（并已注册 binfmt_misc）
-- `losetup` `kpartx` `mount` `btrfs` `mkfs.btrfs` `depmod`（kmod 包）`xz`
+- `losetup` `kpartx` `mount` `btrfs` `mkfs.ext4` `depmod`（kmod 包）`xz`
 - 内核模块注入用 `tar --zstd`（zstd 支持）
 
 ### build-esp.sh
@@ -100,7 +100,7 @@ bash build-esp.sh \
 |------|----------|------|
 | `output/uboot/u-boot.img` | `boot_b` | U-Boot（A/B 启动链第一环） |
 | `output/esp/esp-csot.img` / `esp-boe.img` | `esp` | systemd-boot + 内核 + initramfs + DTB（按面板二选一） |
-| `output/rootfs/rootfs.img` | `linux` | Fedora btrfs 根分区 |
+| `output/rootfs/rootfs.img` | `linux` | Fedora ext4 根分区 |
 
 刷写与真机验证见 `docs/安装指南.md`（手动分区教程 + Windows 一键刷机脚本）。
 
@@ -131,9 +131,9 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 
 | 维度 | 原项目 (Arch) | 本项目 (Fedora) |
 |------|--------------|-----------------|
-| 根文件系统 | f2fs | btrfs（打平子卷，关透明压缩，开 discard） |
+| 根文件系统 | f2fs | ext4（开 discard） |
 | initramfs | mkinitcpio | dracut（模块加载顺序 + GPU 早期固件） |
-| 内核 | pmOS 源码 + 补丁 | 同源码 + 补丁，换 btrfs/蓝牙/THP fragment |
+| 内核 | pmOS 源码 + 补丁 | 同源码 + 补丁，换 ext4/蓝牙/THP fragment（btrfs 保留内置） |
 | 包管理 | pacman | dnf（移除 LibreOffice、官方内核） |
 | A/B 防砖 | qbootctl | qbootctl（chroot 内编译安装） |
 | 传感器栈 | libssc + iio-sensor-proxy + hexagonrpcd | 同源，dnf 安装依赖后本地编译 |
@@ -143,8 +143,8 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 ## 五、已知状态（2026-12-13）
 
 - ✅ 启动链（U-Boot / ESP / rootfs）三件产物可构建、已校验
-- ✅ 内核（7 补丁 + btrfs + 蓝牙补全 + THP）编译完成
-- ✅ rootfs 定制：移除 LibreOffice、加入 qbootctl、btrfs 打平、固件树注入、
+- ✅ 内核（7 补丁 + ext4 + 蓝牙补全 + THP）编译完成
+- ✅ rootfs 定制：移除 LibreOffice、加入 qbootctl、ext4 根分区、固件树注入、
   elish-* 服务注入、传感器本地包（libssc/iio-sensor-proxy/hexagonrpcd）编译安装
 - ✅ initramfs：含面板模块 + GPU 早期固件，排除触控/remoteproc
 - ⏳ 真机首刷验证（触摸/蓝牙/Wi-Fi/传感器等设备能力需真机确认）

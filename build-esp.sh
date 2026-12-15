@@ -6,7 +6,7 @@
 # bootefi bootmgr → systemd-boot 加载 Fedora 内核。
 #
 # 与原项目 make-esp-image.sh 的差异：
-#   - cmdline 用 rootfstype=btrfs（Fedora 根分区）
+#   - cmdline 用 rootfstype=ext4（Fedora 根分区）
 #   - 内核/initramfs/loader entry 使用 Fedora 命名
 #
 # 用法:
@@ -63,7 +63,7 @@ EFI=""
 OUT_DIR=""
 SIZE_MIB=384
 PANEL="csot"
-CMDLINE="quiet rootwait root=PARTLABEL=linux rootfstype=btrfs console=tty0 loglevel=4 systemd.gpt_auto=no cma=256M"
+CMDLINE="quiet rootwait root=PARTLABEL=linux rootfstype=ext4 console=tty0 loglevel=4 systemd.gpt_auto=no cma=256M"
 LABEL="ELISH_ESP"
 
 while [ $# -gt 0 ]; do

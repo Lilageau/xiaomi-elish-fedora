@@ -14,9 +14,9 @@ Turns the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45** while ke
 | Slot | System | Partitions | Notes |
 |------|--------|------------|-------|
 | **slot A** | Android | `boot_a` + `super` (system/vendor/product) | left untouched |
-| **slot B** | Linux | `boot_b`(U-Boot) → `esp`(systemd-boot+kernel) → `linux`(Fedora btrfs) | written by this project |
+| **slot B** | Linux | `boot_b`(U-Boot) → `esp`(systemd-boot+kernel) → `linux`(Fedora ext4) | written by this project |
 
-Boot chain: `ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(btrfs Fedora)`.
+Boot chain: `ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4 Fedora)`.
 
 ---
 
@@ -30,7 +30,7 @@ Directory layout after extraction:
 │   ├── u-boot.img         # U-Boot (flashed to boot_b)
 │   ├── esp-csot.img       # esp for CSOT panels (systemd-boot+kernel+initramfs+DTB)
 │   ├── esp-boe.img        # esp for BOE  panels
-│   └── rootfs.img         # Fedora btrfs root partition (flashed to linux)
+│   └── rootfs.img         # Fedora ext4 root partition (flashed to linux)
 ├── tools/
 │   ├── windows/           # fastboot.exe / adb.exe + runtime libraries
 │   └── parted             # partitioning tool (aarch64 static, pushed to the tablet for manual partitioning)
@@ -163,12 +163,12 @@ Using the §5.2 example values (start 11GB, end 126GB, size 115GB):
 ```sh
 /tmp/parted -s /dev/block/sda resizepart 34 68.5GB
 /tmp/parted -s /dev/block/sda mkpart esp fat32 68.5GB 69.0GB
-/tmp/parted -s /dev/block/sda mkpart linux btrfs 69.0GB 100%
+/tmp/parted -s /dev/block/sda mkpart linux ext4 69.0GB 100%
 ```
 
 - `resizepart 34 68.5GB`: shrink userdata to 68.5GB (`34` is your userdata partition number).
 - `mkpart esp fat32 68.5GB 69.0GB`: create the `esp` partition (512 MiB, PARTLABEL=`esp`).
-- `mkpart linux btrfs 69.0GB 100%`: give the remaining space to `linux` (PARTLABEL=`linux`).
+- `mkpart linux ext4 69.0GB 100%`: give the remaining space to `linux` (PARTLABEL=`linux`).
 
 ### 5.5 Set the esp partition flag
 
@@ -275,7 +275,7 @@ After flashing with `set_active b`, `fastboot reboot` boots into Fedora.
 |-------|--------|----------|
 | Boot | power on → systemd-boot menu → GDM | reaches the graphical desktop |
 | Display | GNOME desktop rendering | panel/DPU working |
-| Root partition | `lsblk -f` / `df -h` | `linux` mounted as btrfs, auto-growfs done |
+| Root partition | `lsblk -f` / `df -h` | `linux` mounted as ext4, auto-growfs done |
 | Anti-brick service | `ls -l /usr/local/bin/qbootctl && sudo qbootctl -m` | binary present, slot can be marked successful |
 | Sensor packages | `ls /usr/lib64/libssc.so.2 /usr/libexec/iio-sensor-proxy /usr/bin/hexagonrpcd` | all three present |
 | Device capabilities | test touch/bluetooth/Wi-Fi/sensors/audio one by one | see below |
