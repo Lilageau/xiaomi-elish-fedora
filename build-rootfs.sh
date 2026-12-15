@@ -623,7 +623,11 @@ done
 mkdir -p "$REPO/output/initramfs"
 if compgen -G "$TREE/boot/initramfs*.img" >/dev/null; then
     cp -f "$TREE"/boot/initramfs*.img "$REPO/output/initramfs/"
-    log "initramfs 已导出: $(ls -la "$REPO/output/initramfs/")"
+    # 导出后删除 rootfs 内的 initramfs：真正引导走 ESP（systemd-boot 从 ESP 根读），
+    # rootfs 里这份是死文件（fstab 不挂载 /boot），删除省 ~86MB 镜像空间。
+    # 5c 段校验用的是已导出的 output/initramfs，删除这里不影响。
+    rm -f "$TREE"/boot/initramfs*.img "$TREE"/boot/initramfs.img
+    log "initramfs 已导出并清理: $(ls -la "$REPO/output/initramfs/")"
 else
     die "未找到生成的 initramfs（$TREE/boot/initramfs*.img）——dracut 阶段可能失败"
 fi

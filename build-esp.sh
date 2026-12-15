@@ -216,6 +216,32 @@ PY
   fi
   log "mdir: 所有 loader 文件存在（双面板容错）"
 
+  # 校验 4：契约校验（对齐上游 verify-boot-payload.sh 的 check_entry）
+  #   读取镜像内的 loader.conf 与 entry，确认 default 指向真实存在的 entry、
+  #   每个 entry 的 options 含 root=PARTLABEL=linux + rootfstype=ext4、
+  #   devicetree 与面板匹配。
+  default_entry=$(mtype -i "$img" "::/loader/loader.conf" 2>/dev/null | sed -n 's/^default  *//p' | head -1)
+  [ -n "$default_entry" ] || die "$img: loader.conf 缺少 default 条目"
+  mdir -i "$img" </dev/null "::/loader/entries/$default_entry" >/dev/null 2>&1 \
+    || die "$img: default 指向不存在的 entry: $default_entry"
+  for en in fedora-elish-csot fedora-elish-boe; do
+    panel=$(echo "$en" | grep -oE 'csot|boe')
+    if [ -n "$INITRD_FB" ]; then
+      names="$en $en-fallback"
+    else
+      names="$en"
+    fi
+    for n in $names; do
+      entry=$(mtype -i "$img" "::/loader/entries/$n.conf" 2>/dev/null) \
+        || die "$img: 读取 /loader/entries/$n.conf 失败"
+      echo "$entry" | grep -q 'root=PARTLABEL=linux' || die "$img: $n.conf 缺 root=PARTLABEL=linux"
+      echo "$entry" | grep -q 'rootfstype=ext4' || die "$img: $n.conf 缺 rootfstype=ext4"
+      echo "$entry" | grep -q "sm8250-xiaomi-elish-$panel.dtb" \
+        || die "$img: $n.conf 的 devicetree 与面板 $panel 不匹配"
+    done
+  done
+  log "契约校验通过：default + root=PARTLABEL=linux + rootfstype=ext4 + 面板 DTB"
+
   ( cd "$OUT_DIR" && sha256sum "esp-$panel.img" >"esp-$panel.img.sha256" )
   log "esp-$panel.img $(stat -c%s "$img") bytes"
   rm -rf -- "$work"
