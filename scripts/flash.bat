@@ -7,10 +7,10 @@ set "FASTBOOT=%~dp0..\tools\windows\fastboot.exe"
 set "IMGDIR=%~dp0..\images"
 
 REM 期望 sha256（与 docs/安装指南.md 保持一致）
-set "UB_SHA=ebe2f1f94e37785a609bfafa6e611574f31f7d732c1dd8f227c7ace43712d267"
-set "CSOT_SHA=ac138b2770a66fdeeea0ea6b3098a31db4420b9ab720cd124650f6720ebdbe4f"
-set "BOE_SHA=3132829d821f9ee4f58bcd1ba942eab50260fcf3900c1717e2ebff10ce91a3ea"
-set "ROOTFS_SHA=b57cb54032180d38dbe60565df6d8b4b41784f8fbcad6d99f4d4456f3dac3d4c"
+set "UB_SHA=da3c27e919fff10e458b5e5148b914fd28b17d145be006f11605001d9eb8b925"
+set "CSOT_SHA=c3682ef6f49cb8a60d5479d210e3ba374d64231bd5b528d082fbf5fcfe584223"
+set "BOE_SHA=90ad01042a0896a871a75d3c381307126051b78cf84af6616887364120ede930"
+set "ROOTFS_SHA=27d03f15dcac45248b350289e60ee6a743fab238b949f55fcc7e5321e9c52718"
 
 echo.
 echo ============================================================

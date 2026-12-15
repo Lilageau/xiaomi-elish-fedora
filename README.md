@@ -162,13 +162,16 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
   iio-sensor-proxy / hexagonrpcd) compiled & installed; Arch-only files excluded on rsync
 - ✅ ESP: `rootfstype=ext4` in the loader entry, dual-path systemd-boot preserved
 - ✅ initramfs: panel module + early GPU firmware included, touch/remoteproc excluded
-- ✅ Release v20261215 published (7z integrity + sha256 manifest verified; flash.bat checksums synced)
-- 🟡 Landlock LSM fragment added (Flatpak sandbox hardening) — takes effect on next kernel rebuild
+- ✅ Release v20261215 republished (overwrites the earlier 1215 build): kernel/rootfs/esp/u-boot all rebuilt so every pending fix is now baked in; 7z + sha256 manifest regenerated and flash.bat checksums synced
+- ✅ Landlock LSM enabled in this build (CONFIG_SECURITY_LANDLOCK=y; Flatpak sandbox hardening)
 - ✅ schedplace evaluated and deliberately skipped: pure UX tuning (thread placement); the kernel's EAS (ENERGY_MODEL/schedutil) already covers placement, non-essential
 - ✅ Anti-brick slot marking fixed: `elish-mark-boot` now passes slot _b explicitly (a no-arg `qbootctl` falls back to the GPT active bit and could mark Android's slot)
 - ✅ U-Boot patches 0003–0005 ported from upstream: console rotation (landscape boot menu), volume-key fix (PMIC pull-up + release flag), neutral SMBIOS model
 - ✅ ESP: ships both panel DTB + 4 loader entries (csot/boe × normal/fallback), so flashing the wrong panel can still boot via the menu
-- ✅ libgtop arm64 model-name fix added (About page Processor field falls back to lscpu) — takes effect on next rootfs rebuild
+- ✅ libgtop arm64 model-name fix active (About page Processor field falls back to lscpu)
+- ✅ initramfs cleanup: dracut output's leftover `/boot` initramfs (~88 MiB) removed from the image
+- ✅ ESP contract check: default entry present + every entry carries `root=PARTLABEL=linux` + `rootfstype=ext4` + matching panel DTB
+- ✅ mpv HDR config moved to system-wide `/etc/mpv/mpv.conf` (no longer dropped by the `home/` rsync exclude)
 - ⏳ First on-device flash pending (touch/bluetooth/Wi-Fi/sensors/audio need real-device verification)
 
 ---
