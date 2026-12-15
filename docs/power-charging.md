@@ -6,7 +6,8 @@
     scripts/build-*.sh     -> build-rootfs.sh (inlined)
     packages/local/*       -> vendor/patches/ (patches)
   B-xxx references the upstream defect ledger (bug.md); "device pass" is the Arch
-  on-device result — pending re-verification on the Fedora port's first flash.
+  on-device result. Fedora port re-verified on real hardware 2026-12-16: charging
+  and suspend/resume both pass.
 -->
 
 # Power and charging

@@ -170,7 +170,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ initramfs 清理：dracut 输出遗留的 `/boot` initramfs（约 88 MiB）已从镜像移除
 - ✅ ESP 契约校验：default 引导项存在 + 每个引导项均含 `root=PARTLABEL=linux` + `rootfstype=ext4` + 匹配的面板 DTB
 - ✅ mpv HDR 配置已迁至系统级 `/etc/mpv/mpv.conf`（不再被 `home/` 的 rsync 排除规则丢弃）
-- ✅ 真机首刷验证通过（2026-12-15）：正常进入 GNOME 桌面，触摸 / Wi-Fi / 蓝牙均正常——传感器 / 音频 / 相机待确认
+- ✅ 真机验证通过（2026-12-15~16）：GNOME 桌面、触摸 / Wi-Fi / 蓝牙 / 相机 / 充电 / 睡眠唤醒均正常——音频 / 传感器 / HDR 待确认
 
 ---
 
