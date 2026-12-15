@@ -170,7 +170,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ initramfs 清理：dracut 输出遗留的 `/boot` initramfs（约 88 MiB）已从镜像移除
 - ✅ ESP 契约校验：default 引导项存在 + 每个引导项均含 `root=PARTLABEL=linux` + `rootfstype=ext4` + 匹配的面板 DTB
 - ✅ mpv HDR 配置已迁至系统级 `/etc/mpv/mpv.conf`（不再被 `home/` 的 rsync 排除规则丢弃）
-- ✅ 真机验证通过（2026-12-15~16）：GNOME 桌面、触摸 / Wi-Fi / 蓝牙 / 相机 / 充电 / 睡眠唤醒 / 音频均正常——传感器 / HDR 待确认
+- ✅ 真机验证通过（2026-12-15~16）：GNOME 桌面、触摸 / Wi-Fi / 蓝牙 / 相机 / 充电 / 睡眠唤醒 / 音频 / 光线传感器 / HDR 均正常——自动旋转（加速度计）待确认
 - 🟡 dnf 默认源已固定为 USTC 国内镜像（Fedora 45 用 dnf5，repo 文件在 `/usr/share/dnf5/repos.d/`，metalink 自动选中的 qlu 等节点会限流 429、导致软件商店一直转圈）——下次重编 rootfs 生效
 
 ---

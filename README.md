@@ -173,7 +173,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ initramfs cleanup: dracut output's leftover `/boot` initramfs (~88 MiB) removed from the image
 - ✅ ESP contract check: default entry present + every entry carries `root=PARTLABEL=linux` + `rootfstype=ext4` + matching panel DTB
 - ✅ mpv HDR config moved to system-wide `/etc/mpv/mpv.conf` (no longer dropped by the `home/` rsync exclude)
-- ✅ First on-device verified (2026-12-15~16): GNOME desktop, touch / Wi-Fi / Bluetooth / camera / charging / suspend+resume / audio all working — sensors / HDR still to confirm
+- ✅ On-device verified (2026-12-15~16): GNOME desktop, touch / Wi-Fi / Bluetooth / camera / charging / suspend+resume / audio / ambient-light sensor / HDR all working — auto-rotation (accelerometer) still to confirm
 - 🟡 dnf default repos pinned to USTC mirror (Fedora 45 uses dnf5; repo files live in `/usr/share/dnf5/repos.d/`, metalink auto-picks a throttled mirror like qlu → HTTP 429 stalls GNOME Software) — takes effect on next rootfs rebuild
 
 ---

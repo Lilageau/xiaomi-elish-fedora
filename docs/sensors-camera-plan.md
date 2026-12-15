@@ -7,7 +7,7 @@
     packages/local/*       -> vendor/patches/ (patches)
   B-xxx references the upstream defect ledger (bug.md); "device pass" is the Arch
   on-device result. Fedora port re-verified on real hardware 2026-12-16: camera
-  passes; sensors (auto-rotation) still pending real-device verification.
+  and ambient-light sensor pass; auto-rotation (accelerometer) still to confirm.
 -->
 
 # Sensors and cameras
