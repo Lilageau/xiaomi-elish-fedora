@@ -160,12 +160,13 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ rootfs customization: LibreOffice removed, qbootctl compiled (aarch64 ELF), ext4 rootfs,
   firmware tree injected, elish-* services injected, sensor local packages (libssc /
   iio-sensor-proxy / hexagonrpcd) compiled & installed; Arch-only files excluded on rsync
-- ✅ ESP: `rootfstype=ext4` in the loader entry, dual-path systemd-boot preserved
+- ✅ ESP: `rootfstype=ext4` in the loader entry; systemd-boot written to both the fallback path (`\EFI\BOOT\BOOTAA64.EFI`) and an independent path (`\EFI\systemd\systemd-bootaa64.efi`)
 - ✅ initramfs: panel module + early GPU firmware included, touch/remoteproc excluded
 - ✅ Release v20261215 republished (overwrites the earlier 1215 build): kernel/rootfs/esp/u-boot all rebuilt so every pending fix is now baked in; 7z + sha256 manifest regenerated and flash.bat checksums synced
 - ✅ Landlock LSM enabled in this build (CONFIG_SECURITY_LANDLOCK=y; Flatpak sandbox hardening)
 - ✅ schedplace evaluated and deliberately skipped: pure UX tuning (thread placement); the kernel's EAS (ENERGY_MODEL/schedutil) already covers placement, non-essential
 - ✅ Anti-brick slot marking fixed: `elish-mark-boot` now passes slot _b explicitly (a no-arg `qbootctl` falls back to the GPT active bit and could mark Android's slot)
+- ✅ U-Boot patch 0002 (systemd-boot-first): the independent path `\EFI\systemd\systemd-bootaa64.efi` is tried before the fallback file, so Windows bcdboot overwriting `\EFI\BOOT\BOOTAA64.EFI` no longer breaks Linux boot — WOA (Windows on ARM) three-boot ready
 - ✅ U-Boot patches 0003–0005 ported from upstream: console rotation (landscape boot menu), volume-key fix (PMIC pull-up + release flag), neutral SMBIOS model
 - ✅ ESP: ships both panel DTB + 4 loader entries (csot/boe × normal/fallback), so flashing the wrong panel can still boot via the menu
 - ✅ libgtop arm64 model-name fix active (About page Processor field falls back to lscpu)

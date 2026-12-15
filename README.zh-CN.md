@@ -157,12 +157,13 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ rootfs 定制：移除 LibreOffice、qbootctl 编译成功（aarch64 ELF）、ext4 根分区、
   固件树注入、elish-* 服务注入、传感器本地包（libssc/iio-sensor-proxy/hexagonrpcd）
   编译安装；Arch 专属文件已由 rsync 排除
-- ✅ ESP：引导项 `rootfstype=ext4`、双路径 systemd-boot 保留
+- ✅ ESP：引导项 `rootfstype=ext4`；systemd-boot 同时写入回退路径（`\EFI\BOOT\BOOTAA64.EFI`）与独立路径（`\EFI\systemd\systemd-bootaa64.efi`）
 - ✅ initramfs：含面板模块 + GPU 早期固件，排除触控/remoteproc
 - ✅ 已重新发布 v20261215（覆盖早前 1215 构建）：内核/rootfs/esp/u-boot 全部重编，所有待生效修复均已并入；7z + sha256 清单重新生成、flash.bat 校验值已同步
 - ✅ Landlock LSM 本次构建已启用（CONFIG_SECURITY_LANDLOCK=y；Flatpak 沙箱加固）
 - ✅ schedplace 已评估、有意不移植：纯体验优化（线程放置微调），内核 EAS（ENERGY_MODEL/schedutil）已兜底，非必需
 - ✅ 防砖 slot 标记已修复：elish-mark-boot 显式传 slot _b（无参数 qbootctl 会回退 GPT active bit，可能标记到 Android 的 slot）
+- ✅ U-Boot 补丁 0002（systemd-boot 优先）：先试独立路径 `\EFI\systemd\systemd-bootaa64.efi`，Windows bcdboot 覆盖 `\EFI\BOOT\BOOTAA64.EFI` 后 Linux 仍可引导——WOA（Windows on ARM）三启动就绪
 - ✅ 从原项目移植 U-Boot 补丁 0003–0005：控制台旋转（横屏引导菜单）、音量键修复（PMIC 上拉 + release 标志）、SMBIOS 型号中性化
 - ✅ ESP：同时放两个面板 DTB + 4 个引导项（csot/boe × 正常/回退），刷错面板也能在引导菜单选对应项救回
 - ✅ libgtop arm64 型号补丁已生效（「关于」页处理器字段回退 lscpu 解析）
