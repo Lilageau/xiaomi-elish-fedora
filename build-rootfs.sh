@@ -605,6 +605,37 @@ dconf update 2>/dev/null || true
 dnf clean all 2>/dev/null || true
 rm -rf /var/cache/dnf/* 2>/dev/null || true
 
+# --- 默认源切换为国内镜像（USTC）---
+# Fedora 45 用 dnf5，发行版 repo 在 /usr/share/dnf5/repos.d/（非旧版 /etc/yum.repos.d），
+# 默认 metalink 由 dnf 自动选镜像，国内环境常命中 qlu 等节点且被限流（HTTP 429），
+# 导致首次 makecache / GNOME 软件商店一直转圈。这里把启用仓库的 metalink 固定为
+# USTC baseurl（aarch64 路径已实测 200）。openh264 走独立域名 codefs.fedoraproject.org
+# 且 skip_if_unavailable=True，保持 metalink 不动。
+python3 - <<'PYEOF'
+import pathlib
+repos = {
+    '/usr/share/dnf5/repos.d/fedora.repo': {
+        '[fedora]': 'baseurl=https://mirrors.ustc.edu.cn/fedora/releases/$releasever/Everything/$basearch/os/',
+    },
+    '/usr/share/dnf5/repos.d/fedora-updates.repo': {
+        '[updates]': 'baseurl=https://mirrors.ustc.edu.cn/fedora/updates/$releasever/Everything/$basearch/',
+    },
+}
+for path, targets in repos.items():
+    p = pathlib.Path(path)
+    lines = p.read_text().splitlines()
+    out, cur = [], None
+    for ln in lines:
+        if ln.startswith('['):
+            cur = ln.strip()
+        if cur in targets and ln.startswith('metalink='):
+            out.append(targets[cur])
+        else:
+            out.append(ln)
+    p.write_text('\n'.join(out) + '\n')
+    print(f'patched {path}')
+PYEOF
+
 echo '=== 移除 LibreOffice 后核对（应无输出）==='
 rpm -qa | grep -iE 'libreoffice|autocorr' || echo 'OK: LibreOffice 已全部移除'
 echo '=== qbootctl 核对 ==='
