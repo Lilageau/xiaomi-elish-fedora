@@ -24,3 +24,6 @@ __pycache__/
 
 # 日志
 *.log
+
+# 发布包组装临时目录（打包后可删）
+/.release-stage/

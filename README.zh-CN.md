@@ -24,11 +24,11 @@ fedora-elish/
 │   ├── build-uboot.sh      #   ⓪ U-Boot 构建（可复用原项目产物，见下）
 │   └── flash.bat           #   Windows 一键刷机（擦 dtbo_b + 刷 boot_b/esp/linux）
 ├── vendor/                 # 从原项目 vendor 的静态资产（本项目已自包含，不依赖原项目）
-│   ├── kernel/             #   pmOS 内核 base config + 7 个补丁
+│   ├── kernel/             #   pmOS 内核 base config + 9 个补丁
 │   ├── rootfs/             #   elish-* 设备服务/脚本/UCM/dconf（原 configs/rootfs）
 │   ├── patches/            #   libssc / iio-sensor-proxy 的本地包补丁
 │   └── uboot/              #   U-Boot config fragment + 补丁 + make-bootimg.py
-├── fragments/              # Fedora 版内核 config fragment（ext4 根分区 / btrfs 保留内置 / landlock / 蓝牙补全 / THP）
+├── fragments/              # Fedora 版内核 config fragment（ext4 根分区 / btrfs 保留内置 / landlock / 蓝牙补全 / THP / GPU 温控）
 ├── configs/                # 本项目自有配置（防砖服务 elish-mark-boot.service）
 ├── docs/                   # 项目文档
 │   ├── 技术路线.md         #   整体技术方案蓝图（怎么做、按什么顺序）
@@ -119,7 +119,7 @@ bash build-esp.sh \
 
 本项目已做到**自包含**，在任意 Linux 机器上均可复现构建：
 
-- **静态资产已 vendor**：内核 base config、7 个补丁、elish-* 设备服务、UCM、dconf、
+- **静态资产已 vendor**：内核 base config、9 个补丁、elish-* 设备服务、UCM、dconf、
   本地包补丁、U-Boot config/patch/make-bootimg.py 全部收录在 `vendor/`，不再读取原项目。
 - **大文件走网络下载**（URL + sha256 固化在脚本内，落盘前校验）：
   - Fedora 45 raw 镜像（3.2G）
@@ -152,7 +152,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 ## 五、已知状态（2026-12-15）
 
 - ✅ 启动链（U-Boot / ESP / rootfs）三件产物可构建、已校验
-- ✅ 内核（7 补丁 + ext4 内置 + 蓝牙补全 + THP；btrfs 保留内置、f2fs 已移除）编译完成
+- ✅ 内核（9 补丁 + ext4 内置 + 蓝牙补全 + THP；btrfs 保留内置、f2fs 已移除）编译完成
 - ✅ 根文件系统 btrfs → ext4 迁移完成（卷标 `linux`、保留块 1%、e2fsck 干净）
 - ✅ rootfs 定制：移除 LibreOffice、qbootctl 编译成功（aarch64 ELF）、ext4 根分区、
   固件树注入、elish-* 服务注入、传感器本地包（libssc/iio-sensor-proxy/hexagonrpcd）
@@ -170,6 +170,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ initramfs 清理：dracut 输出遗留的 `/boot` initramfs（约 88 MiB）已从镜像移除
 - ✅ ESP 契约校验：default 引导项存在 + 每个引导项均含 `root=PARTLABEL=linux` + `rootfstype=ext4` + 匹配的面板 DTB
 - ✅ mpv HDR 配置已迁至系统级 `/etc/mpv/mpv.conf`（不再被 `home/` 的 rsync 排除规则丢弃）
+- ✅ 四项跟进已并入（同步自 Arch 上游 2026-12-15）：HDR tone-map 修复（0006 补丁 B-197/B-200/B-201，PCC/GC 真正写入硬件，`msm.hdr_curve` 运行时开关）、相机方向修复（新增 0008/0009：后摄 rotation=0 / 前摄 180，隐藏 HFLIP/VFLIP）、GPU 温控启用（`CONFIG_DEVFREQ_THERMAL=y`，85°C passive trip 可降频）、mesa-turnip 可选组件（`--with-turnip`，默认镜像不含）
 - ✅ 真机验证通过（2026-12-15~16）：GNOME 桌面、触摸 / Wi-Fi / 蓝牙 / 相机 / 充电 / 睡眠唤醒 / 音频 / 光线传感器 / HDR 均正常——自动旋转（加速度计）待确认
 - 🟡 dnf 默认源已固定为 USTC 国内镜像（Fedora 45 用 dnf5，repo 文件在 `/usr/share/dnf5/repos.d/`，metalink 自动选中的 qlu 等节点会限流 429、导致软件商店一直转圈）——下次重编 rootfs 生效
 

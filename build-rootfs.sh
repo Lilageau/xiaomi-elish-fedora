@@ -13,7 +13,9 @@
 #     5. fstab 挂载 PARTLABEL=linux + x-systemd.growfs 首启扩容
 #     6. 时区上海 / locale zh_CN.UTF-8 / hostname elish / 不预置用户
 #
-#   用法: bash build-rootfs.sh [--skip-download] [--out DIR]
+#   用法: bash build-rootfs.sh [--skip-download] [--with-turnip] [--out DIR]
+#     --with-turnip  opt-in：额外编译 Mesa main 快照的 freedreno Vulkan ICD
+#                    （mesa-turnip），覆盖 mesa-vulkan-drivers 同名文件；默认不装。
 # =============================================================================
 set -euo pipefail
 
@@ -42,9 +44,11 @@ GPU_FW_BASE="https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20260916/qc
 
 OUT_DIR="${OUT_DIR:-$REPO/output/rootfs}"
 SKIP_DOWNLOAD=0
+WITH_TURNIP=0
 for arg in "$@"; do
     case "$arg" in
         --skip-download) SKIP_DOWNLOAD=1 ;;
+        --with-turnip) WITH_TURNIP=1 ;;
         --out) : ;;
         *) : ;;
     esac
@@ -365,6 +369,31 @@ if [ ! -f "$TREE/root/build/libgtop-2.41.3/configure" ]; then
     [ -f "$TREE/root/build/libgtop-2.41.3/configure" ] || die "libgtop 解包目录异常"
     patch -d "$TREE/root/build/libgtop-2.41.3" -p1 -i "$REPO/vendor/patches/libgtop-arm64-model-name.patch"
 fi
+
+# mesa-turnip（opt-in：--with-turnip 才下载/编译，默认镜像不含）——
+# 只编 freedreno Vulkan ICD（libvulkan_freedreno.so + freedreno_icd.aarch64.json），
+# 不动 GL/EGL 栈（Fedora 官方 mesa 继续负责）。用于测试比发行版更新的 Adreno 650
+# Turnip 驱动（Mesa main 快照，对齐原项目 packages/local/mesa-turnip-git 的 pin）。
+# 默认跳过：默认 rootfs 不装 Turnip，缺少它不影响构建缓存一致性。
+MESA_COMMIT="42859b98440e52b55bc8e48e1d68b70a21e33fd0"
+MESA_TB="$LOCAL_SRC/mesa-$MESA_COMMIT.tar.gz"
+if [ "$WITH_TURNIP" -eq 1 ]; then
+    if [ ! -s "$MESA_TB" ]; then
+        curl -fL --retry 3 --connect-timeout 15 --max-time 600 -o "$MESA_TB" \
+            "https://gitlab.freedesktop.org/mesa/mesa/-/archive/$MESA_COMMIT/mesa-$MESA_COMMIT.tar.gz" \
+            || die "下载 mesa 源码失败"
+    fi
+    [ "$(sha256sum "$MESA_TB" | cut -d' ' -f1)" = "cfa6de098966acbd84bf877e1df6b7fdba5ff62e724e694dc6d8a0af9856035e" ] \
+        || die "mesa 源码 sha256 不匹配"
+    if [ ! -f "$TREE/root/build/mesa-$MESA_COMMIT/meson.build" ]; then
+        rm -rf "$TREE/root/build/mesa-$MESA_COMMIT"
+        tar -xzf "$MESA_TB" -C "$TREE/root/build"
+        [ -f "$TREE/root/build/mesa-$MESA_COMMIT/meson.build" ] || die "mesa 解包目录异常"
+    fi
+    log "mesa-turnip 源码就绪（opt-in）: $MESA_COMMIT"
+else
+    log "mesa-turnip 未启用（默认 opt-in 跳过；需要时加 --with-turnip）"
+fi
 log "本地包源码就绪"
 
 # ---------------------------------------------------------------------------
@@ -407,6 +436,12 @@ if [ -f /etc/zeroproxy-tls/ca-bundle.pem ] \
    && ! grep -q "WorkBuddy Dedicated CA" "$TREE/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem" 2>/dev/null; then
     cat /etc/zeroproxy-tls/ca-bundle.pem >> "$TREE/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
     log "已追加代理 CA 到 chroot CA bundle（解决 dnf SSL 校验）"
+fi
+
+if [ "$WITH_TURNIP" -eq 1 ]; then
+    touch "$TREE/root/build/.with-turnip"
+else
+    rm -f "$TREE/root/build/.with-turnip"
 fi
 
 chroot "$TREE" /usr/bin/env -i PATH=/usr/bin:/usr/sbin:/bin:/sbin \
@@ -513,6 +548,52 @@ if [ -d /root/build/libgtop-2.41.3 ]; then
     fi
 else
     echo 'WARN: /root/build/libgtop-2.41.3 不存在，跳过 libgtop 编译（About 页处理器为空）'
+fi
+
+# --- 编译 mesa-turnip（opt-in：仅当 host 传入 --with-turnip 时执行）---
+#     只编 freedreno Vulkan ICD（libvulkan_freedreno.so + freedreno_icd.aarch64.json），
+#     GL/EGL 仍用 Fedora 官方 mesa。对齐原项目 packages/local/mesa-turnip-git/PKGBUILD
+#     的 meson 选项与 Mesa main pin。安装会覆盖 mesa-vulkan-drivers 的同名两个文件，
+#     回滚：dnf reinstall mesa-vulkan-drivers。
+#     安装路径用 /usr/lib64（Fedora aarch64 标准 libdir；原项目 Arch 用 /usr/lib）。
+if [ -f /root/build/.with-turnip ]; then
+    MESA_DIR=$(ls -d /root/build/mesa-42859b98* 2>/dev/null | head -1)
+    if [ -n "$MESA_DIR" ]; then
+        dnf -y install meson ninja-build python3-mako python3-pyyaml python3-packaging \
+            libdrm-devel libdisplay-info-devel wayland-devel wayland-protocols-devel \
+            vulkan-headers glslang spirv-tools-devel expat-devel zlib-devel \
+            gcc gcc-c++ >/dev/null 2>&1
+        echo '--- 编译 mesa-turnip（freedreno Vulkan ICD，Mesa main 42859b98）---'
+        ( cd "$MESA_DIR" && rm -rf build && \
+          meson setup build \
+            --prefix=/usr --libdir=lib64 \
+            --buildtype=release \
+            -Dvulkan-drivers=freedreno \
+            -Dgallium-drivers=freedreno \
+            -Dplatforms=wayland \
+            -Dllvm=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dgbm=disabled \
+            -Dglvnd=disabled && \
+          ninja -C build && \
+          install -Dm755 build/src/freedreno/vulkan/libvulkan_freedreno.so /usr/lib64/libvulkan_freedreno.so && \
+          install -Dm644 build/src/freedreno/vulkan/freedreno_icd.aarch64.json /usr/share/vulkan/icd.d/freedreno_icd.aarch64.json )
+        ldconfig
+        if [ -s /usr/lib64/libvulkan_freedreno.so ] && [ -s /usr/share/vulkan/icd.d/freedreno_icd.aarch64.json ]; then
+            echo 'OK: mesa-turnip 已安装（/usr/lib64/libvulkan_freedreno.so + freedreno_icd.aarch64.json）'
+            echo '    回滚: dnf reinstall mesa-vulkan-drivers'
+        else
+            echo 'WARN: mesa-turnip 安装产物缺失' >&2
+        fi
+    else
+        echo 'WARN: /root/build/mesa-* 不存在，跳过 mesa-turnip 编译'
+    fi
+else
+    echo 'INFO: mesa-turnip 未启用（默认 opt-in 跳过；需要时 host 端加 --with-turnip）'
 fi
 
 # --- 生成 dracut initramfs（GPU 早期固件 + 模块加载顺序）---

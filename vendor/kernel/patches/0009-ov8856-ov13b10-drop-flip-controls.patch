@@ -1,0 +1,42 @@
+Subject: [PATCH] media: i2c: ov8856/ov13b10: hide flip controls from libcamera
+
+libcamera 0.7.2 honors the V4L2 camera sensor rotation metadata by
+setting the sensor horizontal/vertical flip controls when the requested
+orientation can be expressed with flips.  With the elish camera nodes
+at rotation=180 that makes libcamera program hflip+vflip, but the
+OV8856 vflip sequence breaks its 3280x2464 sensor mode: streams at
+1920x1080 and above never produce frames, so Snapshot (which picks
+1920x1080) shows a black front-camera preview.  Keep the rotation
+metadata in the client transform path instead (PipeWire exposes
+api.libcamera.rotation and the GStreamer image-orientation tag) by not
+registering the HFLIP/VFLIP controls, so libcamera never touches the
+sensor flip registers and every sensor mode streams normally.
+
+---
+--- a/drivers/media/i2c/ov8856.c
++++ b/drivers/media/i2c/ov8856.c
+@@ -1949,10 +1949,6 @@
+ 				     V4L2_CID_TEST_PATTERN,
+ 				     ARRAY_SIZE(ov8856_test_pattern_menu) - 1,
+ 				     0, 0, ov8856_test_pattern_menu);
+-	v4l2_ctrl_new_std(ctrl_hdlr, &ov8856_ctrl_ops,
+-			  V4L2_CID_HFLIP, 0, 1, 1, 0);
+-	v4l2_ctrl_new_std(ctrl_hdlr, &ov8856_ctrl_ops,
+-			  V4L2_CID_VFLIP, 0, 1, 1, 0);
+ 	if (ctrl_hdlr->error) {
+ 		ret = ctrl_hdlr->error;
+ 		goto err_ctrl_handler_free;
+--- a/drivers/media/i2c/ov13b10.c
++++ b/drivers/media/i2c/ov13b10.c
+@@ -1436,11 +1436,6 @@
+ 				     ARRAY_SIZE(ov13b10_test_pattern_menu) - 1,
+ 				     0, 0, ov13b10_test_pattern_menu);
+ 
+-	v4l2_ctrl_new_std(ctrl_hdlr, &ov13b10_ctrl_ops,
+-			  V4L2_CID_HFLIP, 0, 1, 1, 0);
+-	v4l2_ctrl_new_std(ctrl_hdlr, &ov13b10_ctrl_ops,
+-			  V4L2_CID_VFLIP, 0, 1, 1, 0);
+-
+ 	if (ctrl_hdlr->error) {
+ 		ret = ctrl_hdlr->error;
+ 		dev_err(ov13b->dev, "%s control init failed (%d)\n",

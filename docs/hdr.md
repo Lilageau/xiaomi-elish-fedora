@@ -22,7 +22,7 @@ device.
 |---|---|
 | HDR10 playback | mpv `gpu-next` + libplacebo tone-map to SDR at the renderer; acceptable quality |
 | System-level BT.2100 | implemented: `[default, sdr-native, bt2100]` both ways, KMS `Colorspace=9` |
-| PQ → panel curve | implemented, uncalibrated; `msm.hdr_tone_map` can bypass it at runtime |
+| PQ → panel curve | implemented, uncalibrated; `msm.hdr_curve` can bypass it at runtime |
 | Dolby Vision output | impossible: mainline has no DV display path; the ceiling is post-decode tone mapping |
 | Panel calibration | not done: no peak-luminance/EOTF/primary measurements, 400 nit is a conservative assumption |
 
@@ -74,14 +74,28 @@ SDR white at 54% grey and the whole screen dark.
 | Step | Location |
 |---|---|
 | Connector publishes HDR capabilities | `vendor/kernel/patches/0005-drm-msm-dsi-publish-hdr-capabilities.patch` |
-| PQ → panel mapping | `vendor/kernel/patches/0006-drm-msm-dpu-tone-map-pq-for-bt2020.patch` |
+| PQ → panel mapping | `vendor/kernel/patches/0006-drm-msm-dpu-tone-map-pq-for-bt2020.patch` (B-197/B-200/B-201 fixed) |
 | User entry point | `vendor/rootfs/usr/local/bin/elish-hdr` |
 
 Patch essentials: synthesise a 256-byte EDID (native timing 1600×2560@120 plus a
 CTA extension advertising ST2084/type 1 and BT2020RGB), attach
 `HDR_OUTPUT_METADATA` and `Colorspace` (`Default`/`BT2020_RGB`), and let the DPU
 program DSPP GC (1024-entry PQ→sRGB) and PCC (BT.2020→BT.709) automatically when
-the connector is in BT2020 and the user has no custom LUT.
+the connector is in BT2020 and the user has no custom LUT. The runtime knob is
+the `msm.hdr_curve` module parameter (0 off, 1 SDR white at 100 nit, 2 at 203
+nit, 3 inverted diagnostic).
+
+0006 fix record (synced from upstream, 2026-12-16): the earlier revision never
+programmed PCC/GC on the device (B-200: `crtc_state->state` is NULL after
+`swap_state()`, so the guard bailed out every commit), dropped connectors on
+plane-only commits, and had no per-CRTC LUT caching (B-197) nor DSPP reservation
+at modeset (B-201). The current revision passes the atomic commit state into
+`_dpu_crtc_setup_cp_blocks()` explicitly, caches `hdr_programmed`/`hdr_programmed_curve`
+plus one `devm_kzalloc` GC LUT per CRTC, reserves LM-paired DSPP blocks
+unconditionally, and scans current connector states via `drm_connector_list_iter`.
+Device-verified on Arch (CSOT, 7.3.8): `elish-hdr on` programs PCC/GC once per
+mixer, subsequent window commits trigger zero extra calls, `elish-hdr off` clears
+both.
 
 Two traps that cost time: the EDID Colorimetry block is rejected as empty by
 libdisplay-info when it carries a one-byte payload (it must be two), and creating

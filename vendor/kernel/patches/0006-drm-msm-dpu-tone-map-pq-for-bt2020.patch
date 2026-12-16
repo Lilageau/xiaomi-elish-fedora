@@ -1,6 +1,14 @@
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
-@@ -790,6 +790,356 @@
+@@ -14,6 +14,7 @@
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_blend.h>
++#include <drm/drm_connector.h>
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_flip_work.h>
+ #include <drm/drm_framebuffer.h>
+@@ -790,6 +791,369 @@
  	return 0;
  }
  
@@ -289,25 +297,38 @@
 +	7131793195LL, -2523722783LL, -312673619LL, -535152925LL, 4865768450LL, -35648229LL, -78168405LL, -432073710LL, 4804779914LL,
 +};
 +
-+static bool dpu_crtc_hdr_tone_map_needed(struct drm_crtc_state *state)
++static bool dpu_crtc_hdr_tone_map_needed(struct drm_crtc *crtc,
++					 struct drm_atomic_commit *state)
 +{
++	struct drm_connector_list_iter iter;
 +	struct drm_connector_state *conn_state;
 +	struct drm_connector *connector;
-+	unsigned int i;
++	bool needed = false;
 +
-+	if (!hdr_curve || !state->state)
++	if (!hdr_curve || !state)
 +		return false;
 +
-+	/* In bt2100 Mutter encodes the desktop as PQ/BT2020, so the */
-+	/* connector colours space is what triggers the mapping. */
-+	for_each_new_connector_in_state(state->state, connector, conn_state, i) {
-+		if (conn_state->crtc != state->crtc)
++	/*
++	 * In bt2100 Mutter encodes the desktop as PQ/BT2020, so the connector
++	 * colours space is what triggers the mapping.  Read the current
++	 * connector states: connectors not carried by this commit (e.g. a
++	 * plane-only update) are absent from state->connectors, and checking
++	 * only the commit's new states disabled the tone map on the first
++	 * plane update after the colour-mode switch (bug.md B-201).
++	 */
++	drm_connector_list_iter_begin(crtc->dev, &iter);
++	drm_for_each_connector_iter(connector, &iter) {
++		conn_state = connector->state;
++		if (!conn_state || conn_state->crtc != crtc)
 +			continue;
-+		if (conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB)
-+			return true;
++		if (conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB) {
++			needed = true;
++			break;
++		}
 +	}
++	drm_connector_list_iter_end(&iter);
 +
-+	return false;
++	return needed;
 +}
 +
 +static const u16 *dpu_crtc_hdr_lut(void)
@@ -357,58 +378,173 @@
  static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
  		struct dpu_hw_pcc_cfg *cfg)
  {
-@@ -853,10 +1203,16 @@
+@@ -844,21 +1208,40 @@
+ 	gc_lut->flags = 0;
+ }
+ 
+-static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
++static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc,
++				      struct drm_atomic_commit *state)
+ {
+-	struct drm_crtc_state *state = crtc->state;
++	struct drm_crtc_state *crtc_state = crtc->state;
+ 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+ 	struct dpu_crtc_mixer *mixer = cstate->mixers;
+ 	struct dpu_hw_pcc_cfg cfg;
  	struct dpu_hw_gc_lut *gc_lut;
  	struct dpu_hw_ctl *ctl;
  	struct dpu_hw_dspp *dspp;
-+	bool hdr;
++	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
++	bool hdr, hdr_changed;
  	int i;
  
++	/*
++	 * Reprogram only when something the tone map depends on changed.
++	 * Without the cached state a BT2020 commit re-entered this path on
++	 * every pointer or plane update and rebuilt a 1024-entry GC LUT
++	 * per mixer for each frame.
++	 */
++	hdr = dpu_crtc_hdr_tone_map_needed(crtc, state);
++	hdr_changed = hdr != dpu_crtc->hdr_programmed ||
++		      (hdr && dpu_crtc->hdr_programmed_curve != hdr_curve);
++	if (hdr_changed)
++		dev_dbg(crtc->dev->dev, "HDR tone map: curve %u -> %u\n",
++			dpu_crtc->hdr_programmed_curve, hdr_curve);
  
 -	if (!state->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(state))
-+	hdr = dpu_crtc_hdr_tone_map_needed(state);
-+	if (hdr)
-+		dev_dbg(crtc->dev->dev, "HDR tone map: curve %u\n", hdr_curve);
-+
-+	if (!state->color_mgmt_changed &&
-+	    !drm_atomic_crtc_needs_modeset(state) && !hdr)
++	if (!crtc_state->color_mgmt_changed &&
++	    !drm_atomic_crtc_needs_modeset(crtc_state) && !hdr_changed)
  		return;
  
++	if (hdr && !crtc_state->gamma_lut && dpu_crtc->hdr_gc_lut && hdr_changed)
++		_dpu_crtc_fill_gc_lut_hdr(dpu_crtc->hdr_gc_lut);
++
  	for (i = 0; i < cstate->num_mixers; i++) {
-@@ -867,11 +1223,14 @@
+ 		ctl = mixer[i].lm_ctl;
+ 		dspp = mixer[i].hw_dspp;
+@@ -867,11 +1250,14 @@
  			continue;
  
  		if (dspp->ops.setup_pcc) {
 -			if (!state->ctm) {
 -				dspp->ops.setup_pcc(dspp, NULL);
 -			} else {
-+			if (state->ctm) {
- 				_dpu_crtc_get_pcc_coeff(state, &cfg);
- 				dspp->ops.setup_pcc(dspp, &cfg);
+-				_dpu_crtc_get_pcc_coeff(state, &cfg);
++			if (crtc_state->ctm) {
++				_dpu_crtc_get_pcc_coeff(crtc_state, &cfg);
++				dspp->ops.setup_pcc(dspp, &cfg);
 +			} else if (hdr) {
 +				_dpu_crtc_get_pcc_coeff_hdr(&cfg);
-+				dspp->ops.setup_pcc(dspp, &cfg);
+ 				dspp->ops.setup_pcc(dspp, &cfg);
 +			} else {
 +				dspp->ops.setup_pcc(dspp, NULL);
  			}
  
  			/* stage config flush mask */
-@@ -880,13 +1239,16 @@
+@@ -880,15 +1266,22 @@
  		}
  
  		if (dspp->ops.setup_gc) {
 -			if (!state->gamma_lut) {
-+			if (!state->gamma_lut && !hdr) {
++			if (!crtc_state->gamma_lut && !hdr) {
  				dspp->ops.setup_gc(dspp, NULL);
  			} else {
- 				gc_lut = kzalloc_obj(*gc_lut);
- 				if (!gc_lut)
- 					continue;
+-				gc_lut = kzalloc_obj(*gc_lut);
+-				if (!gc_lut)
+-					continue;
 -				_dpu_crtc_get_gc_lut(state, gc_lut);
-+				if (state->gamma_lut)
-+					_dpu_crtc_get_gc_lut(state, gc_lut);
-+				else
-+					_dpu_crtc_fill_gc_lut_hdr(gc_lut);
++				gc_lut = crtc_state->gamma_lut ? NULL : dpu_crtc->hdr_gc_lut;
++				if (!gc_lut) {
++					gc_lut = kzalloc_obj(*gc_lut);
++					if (!gc_lut)
++						continue;
++					if (crtc_state->gamma_lut)
++						_dpu_crtc_get_gc_lut(crtc_state, gc_lut);
++					else
++						_dpu_crtc_fill_gc_lut_hdr(gc_lut);
++				}
  				dspp->ops.setup_gc(dspp, gc_lut);
- 				kfree(gc_lut);
+-				kfree(gc_lut);
++				if (gc_lut != dpu_crtc->hdr_gc_lut)
++					kfree(gc_lut);
  			}
+ 
+ 			/* stage config flush mask */
+@@ -896,6 +1289,9 @@
+ 				mixer[i].hw_dspp->idx, DPU_DSPP_GC);
+ 		}
+ 	}
++
++	dpu_crtc->hdr_programmed = hdr;
++	dpu_crtc->hdr_programmed_curve = hdr ? hdr_curve : 0;
+ }
+ 
+ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
+@@ -928,7 +1324,7 @@
+ 
+ 	_dpu_crtc_blend_setup(crtc);
+ 
+-	_dpu_crtc_setup_cp_blocks(crtc);
++	_dpu_crtc_setup_cp_blocks(crtc, state);
+ 
+ 	/*
+ 	 * PP_DONE irq is only used by command mode for now.
+@@ -1241,6 +1637,8 @@
+ 
+ 	trace_dpu_crtc_disable(DRMID(crtc), false, dpu_crtc);
+ 	dpu_crtc->enabled = false;
++	dpu_crtc->hdr_programmed = false;
++	dpu_crtc->hdr_programmed_curve = 0;
+ 
+ 	if (atomic_read(&dpu_crtc->frame_pending)) {
+ 		trace_dpu_crtc_disable_frame_pending(DRMID(crtc),
+@@ -1423,8 +1821,13 @@
+ 	else
+ 		topology.num_lm = 1;
+ 
+-	if (crtc_state->ctm || crtc_state->gamma_lut)
+-		topology.num_dspp = topology.num_lm;
++	/*
++	 * Always reserve the DSPP paired with every mixer: the HDR tone map
++	 * programs PCC and the GC LUT through these blocks even without a CTM
++	 * or gamma LUT, and a connector colour-mode switch does not trigger a
++	 * resource reallocation (bug.md B-201).
++	 */
++	topology.num_dspp = topology.num_lm;
+ 
+ 	return topology;
+ }
+@@ -1898,6 +2301,10 @@
+ 	spin_lock_init(&dpu_crtc->spin_lock);
+ 	atomic_set(&dpu_crtc->frame_pending, 0);
+ 
++	/* Reused across commits; filled only when hdr_curve changes. */
++	dpu_crtc->hdr_gc_lut = devm_kzalloc(dev->dev, sizeof(*dpu_crtc->hdr_gc_lut),
++					      GFP_KERNEL);
++
+ 	init_completion(&dpu_crtc->frame_done_comp);
+ 
+ 	INIT_LIST_HEAD(&dpu_crtc->frame_event_list);
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+@@ -19,6 +19,8 @@
+ /* define the maximum number of in-flight frame events */
+ #define DPU_CRTC_FRAME_EVENT_SIZE	4
+ 
++struct dpu_hw_gc_lut;
++
+ /**
+  * enum dpu_crtc_client_type: crtc client type
+  * @RT_CLIENT:	RealTime client like video/cmd mode display
+@@ -183,6 +185,11 @@
+ 	struct dpu_core_perf_params cur_perf;
+ 
+ 	struct dpu_crtc_smmu_state_data smmu_state;
++
++	/* HDR tone map programming state (patch 0006) */
++	bool hdr_programmed;
++	unsigned int hdr_programmed_curve;
++	struct dpu_hw_gc_lut *hdr_gc_lut;
+ };
+ 
+ #define to_dpu_crtc(x) container_of(x, struct dpu_crtc, base)

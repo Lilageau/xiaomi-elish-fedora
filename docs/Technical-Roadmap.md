@@ -16,7 +16,7 @@
 |-----------|------|
 | System | Fedora 45 Workstation (aarch64), GNOME, Chinese locale, Asia/Shanghai timezone, no pre-created user |
 | Root filesystem | ext4, first-boot grow via x-systemd.growfs |
-| Kernel | elish-7.3.8 (LLVM build) + 7 device patches + bluetooth + ext4 built-in + EFI stub (btrfs kept built-in) |
+| Kernel | elish-7.3.8 (LLVM build) + 9 device patches + bluetooth + ext4 built-in + EFI stub (btrfs kept built-in) |
 | Boot chain | new U-Boot/ESP chain (see §2), fixing the old chain's "dnf kernel update doesn't take effect" problem |
 | Device capabilities | touch, bluetooth, Wi-Fi, speakers/mic, sensors/auto-rotate, camera, HDR, fast charging all working |
 
@@ -55,7 +55,7 @@ flash the one matching your panel — no boot-menu switching needed.
 
 ```
 Stage 1 boot chain        ✅ U-Boot build (u-boot.img → boot_b)
-Stage 2 kernel            ✅ build (7 patches + ext4 + bluetooth + EFI stub)
+Stage 2 kernel            ✅ build (9 patches + ext4 + bluetooth + EFI stub)
 Stage 3 initramfs         ✅ dracut (GPU firmware + panel module + omit_drivers + gzip)
 Stage 4 ESP image         ✅ esp-csot.img / esp-boe.img per panel (384 MiB each)
 Stage 5 rootfs            ✅ LibreOffice removed + qbootctl compiled + ext4 rootfs
@@ -78,15 +78,17 @@ Dependencies: stages 2,3 → stage 4; stage 5 → stages 6,7; stages 1,4,7 → s
 
 ### Stage 2: Kernel
 
-Reuses the pmOS kernel source + 7 patches + base config, swapping in the fragments:
+Reuses the pmOS kernel source + 9 patches + base config, swapping in the fragments:
 
 | Input | Notes |
 |-------|-------|
 | Source | linux-elish-7.3.8 (sha512 pinned) |
-| 7 patches | vendor/kernel/patches/: TDM speaker, mic ADC, rear camera, depth-sensor detach, HDR, PQ tone-map, panel clock |
+| 9 patches | vendor/kernel/patches/: TDM speaker, mic ADC, rear camera, depth-sensor detach, HDR capability publish, PQ tone-map (B-197/B-200/B-201 fixes), panel clock, camera rotation (rear 0°/front 180°), hide HFLIP/VFLIP |
 | fragment 50-btrfs-builtin | CONFIG_BTRFS_FS=y kept built-in (fallback); root is ext4 (base config =y); f2fs removed |
 | fragment 60-bluetooth-full | adds RFCOMM/BNEP/HIDP/MSFTEXT/AOSPEXT |
 | fragment 70-thp-madvise | desktop interaction latency tuning |
+| fragment 80-landlock | CONFIG_SECURITY_LANDLOCK=y (Flatpak sandbox hardening) |
+| fragment 90-devfreq-thermal | CONFIG_DEVFREQ_THERMAL=y (GPU registers as devfreq cooling device; 85 °C passive trips can downclock) |
 | EFI stub | base config already has CONFIG_EFI_STUB=y |
 
 - Build: LLVM (clang + ld.lld), `make Image.gz dtbs modules`

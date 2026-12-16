@@ -25,11 +25,11 @@ fedora-elish/
 │   ├── build-uboot.sh      #   ⓪ U-Boot build (can reuse the upstream artifact, see below)
 │   └── flash.bat           #   Windows one-click flash (erase dtbo_b + flash boot_b/esp/linux)
 ├── vendor/                 # static assets vendored from upstream (self-contained, no upstream dependency)
-│   ├── kernel/             #   pmOS kernel base config + 7 patches
+│   ├── kernel/             #   pmOS kernel base config + 9 patches
 │   ├── rootfs/             #   elish-* device services/scripts/UCM/dconf (former configs/rootfs)
 │   ├── patches/            #   local package patches for libssc / iio-sensor-proxy
 │   └── uboot/              #   U-Boot config fragment + patches + make-bootimg.py
-├── fragments/              # Fedora kernel config fragments (ext4 root / btrfs kept built-in / landlock / bluetooth / THP)
+├── fragments/              # Fedora kernel config fragments (ext4 root / btrfs kept built-in / landlock / bluetooth / THP / GPU thermal)
 ├── configs/                # project-owned configs (anti-brick service elish-mark-boot.service)
 ├── docs/                   # documentation
 │   ├── Technical-Roadmap.md    #   overall technical blueprint (how, in what order)
@@ -120,7 +120,7 @@ Flashing and on-device verification: see `docs/Installation-Guide.md` (manual pa
 
 This project is **self-contained** and can be rebuilt on any Linux machine:
 
-- **Static assets are vendored**: kernel base config, 7 patches, elish-* device services, UCM,
+- **Static assets are vendored**: kernel base config, 9 patches, elish-* device services, UCM,
   dconf, local package patches, U-Boot config/patch/make-bootimg.py are all under `vendor/`;
   the upstream repo is no longer read.
 - **Large files are downloaded over the network** (URL + sha256 pinned in the scripts, verified before use):
@@ -155,7 +155,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 ## 5. Current status (2026-12-15)
 
 - ✅ Boot chain (U-Boot / ESP / rootfs) — all three artifacts build and are checksum-verified
-- ✅ Kernel (7 patches + ext4 built-in + bluetooth + THP; btrfs kept built-in, f2fs removed) compiles
+- ✅ Kernel (9 patches + ext4 built-in + bluetooth + THP; btrfs kept built-in, f2fs removed) compiles
 - ✅ Root filesystem migrated btrfs → ext4 (label `linux`, 1% reserved blocks, e2fsck clean)
 - ✅ rootfs customization: LibreOffice removed, qbootctl compiled (aarch64 ELF), ext4 rootfs,
   firmware tree injected, elish-* services injected, sensor local packages (libssc /
@@ -173,6 +173,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ initramfs cleanup: dracut output's leftover `/boot` initramfs (~88 MiB) removed from the image
 - ✅ ESP contract check: default entry present + every entry carries `root=PARTLABEL=linux` + `rootfstype=ext4` + matching panel DTB
 - ✅ mpv HDR config moved to system-wide `/etc/mpv/mpv.conf` (no longer dropped by the `home/` rsync exclude)
+- ✅ Four follow-ups landed (synced from Arch upstream 2026-12-15): HDR tone-map fix (patch 0006, B-197/B-200/B-201 — PCC/GC now actually programmed to hardware, runtime knob `msm.hdr_curve`), camera orientation fix (new patches 0008/0009: rear rotation=0 / front 180, HFLIP/VFLIP hidden), GPU thermal throttling enabled (`CONFIG_DEVFREQ_THERMAL=y`, 85 °C passive trips can now downclock), mesa-turnip opt-in (`--with-turnip`, not in default image)
 - ✅ On-device verified (2026-12-15~16): GNOME desktop, touch / Wi-Fi / Bluetooth / camera / charging / suspend+resume / audio / ambient-light sensor / HDR all working — auto-rotation (accelerometer) still to confirm
 - 🟡 dnf default repos pinned to USTC mirror (Fedora 45 uses dnf5; repo files live in `/usr/share/dnf5/repos.d/`, metalink auto-picks a throttled mirror like qlu → HTTP 429 stalls GNOME Software) — takes effect on next rootfs rebuild
 

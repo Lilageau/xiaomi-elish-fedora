@@ -8,9 +8,9 @@ set "IMGDIR=%~dp0..\images"
 
 REM 期望 sha256（与 docs/安装指南.md 保持一致）
 set "UB_SHA=da3c27e919fff10e458b5e5148b914fd28b17d145be006f11605001d9eb8b925"
-set "CSOT_SHA=c3682ef6f49cb8a60d5479d210e3ba374d64231bd5b528d082fbf5fcfe584223"
-set "BOE_SHA=90ad01042a0896a871a75d3c381307126051b78cf84af6616887364120ede930"
-set "ROOTFS_SHA=27d03f15dcac45248b350289e60ee6a743fab238b949f55fcc7e5321e9c52718"
+set "CSOT_SHA=3709af974d1fefac508533dadfb71f6a6fe66aa9f04d34ad799397e26fee5cac"
+set "BOE_SHA=bc3a3aa37ab32174568631c93d0c675cbed3823d186a9c9ff5c9145f75d41ea7"
+set "ROOTFS_SHA=ffe665d51f63a87b150d161004780542d7e81157b4494346a5108483172dcded"
 
 echo.
 echo ============================================================

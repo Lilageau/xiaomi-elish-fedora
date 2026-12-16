@@ -5,3 +5,5 @@
 0005-drm-msm-dsi-publish-hdr-capabilities.patch
 0006-drm-msm-dpu-tone-map-pq-for-bt2020.patch
 0007-drm-panel-nt36523-round-up-elish-clock.patch
+0008-elish-camera-rotation-landscape.patch
+0009-ov8856-ov13b10-drop-flip-controls.patch

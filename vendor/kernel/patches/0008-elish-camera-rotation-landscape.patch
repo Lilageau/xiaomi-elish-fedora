@@ -1,0 +1,36 @@
+Subject: [PATCH] arm64: dts: qcom: sm8250-xiaomi-elish: fix camera rotation for landscape UI
+
+The compositor's default UI orientation is landscape (the portrait panel
+is rotated by the panel-orientation quirk), while Snapshot 51.0 ignores
+api.libcamera.rotation and only follows PipeWire's image-orientation tag.
+With the sensor flip controls removed by the companion OV13B10/OV8856
+patch, libcamera leaves sensor output untouched and reports the DT
+rotation as the mounting orientation.  The OV8856 front sensor outputs
+upside down relative to landscape and needs rotation=180 (PipeWire
+publishes rotate-180, which Snapshot's tag consumer applies to preview
+and JPEG EXIF).  The OV13B10 rear sensor already outputs upright, so it
+needs rotation=0; rotation=180 would make PipeWire publish rotate-180
+and Snapshot render it upside down.  rotation=270 made both cameras
+publish rotate-90 and Snapshot render portrait, sideways previews.
+
+---
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
+@@ -607,7 +607,7 @@
+ 		pinctrl-names = "default";
+ 
+ 		orientation = <1>; /* Rear facing */
+-		rotation = <270>;
++		rotation = <0>;
+ 
+ 		port {
+ 			ov13b10_wide_ep: endpoint {
+@@ -674,7 +674,7 @@
+ 		pinctrl-names = "default";
+ 
+ 		orientation = <0>; /* Front facing */
+-		rotation = <270>;
++		rotation = <180>;
+ 
+ 		port {
+ 			ov8856_front_ep: endpoint {

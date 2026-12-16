@@ -3,7 +3,7 @@
 # build-kernel.sh — Fedora 版内核构建（xiaomi-elish / SM8250）
 #
 # 复用原项目 Magma-71453/xiaomi-mipad5pro-archlinuxarm 的 elish-7.3.8 内核源码
-# （mainline v7.3.8 + SM8250 设备 delta）、7 个补丁和基础 config，
+# （mainline v7.3.8 + SM8250 设备 delta）、9 个补丁和基础 config，
 # 仅替换 fragments（ext4 根分区 / btrfs 保留内置 / f2fs 移除 + 蓝牙补全 + THP），
 # 跳过 Arch 专属的 headers 导出和 pacman 打包。
 #
@@ -121,6 +121,10 @@ configure() {
   make -C "$SRC_DIR" O="$OBJ_DIR" ARCH="$ARCH" LLVM=1 olddefconfig >"$BUILD_DIR/config.log" 2>&1 || die "olddefconfig failed"
   [ -f "$OBJ_DIR/.config" ] || die "olddefconfig produced no .config"
   grep -qx 'CONFIG_EXT4_FS=y' "$OBJ_DIR/.config" || die "CONFIG_EXT4_FS 不是 =y（ext4 必须内置）"
+  # config 硬性断言（对齐原项目 config-requirements 机制，仅保留本项目用到的符号）：
+  # olddefconfig 可能静默丢弃 fragment 符号，缺失时必须失败而不是带病出包。
+  grep -qx 'CONFIG_SECURITY_LANDLOCK=y' "$OBJ_DIR/.config" || die "CONFIG_SECURITY_LANDLOCK 不是 =y（Flatpak 沙箱依赖）"
+  grep -qx 'CONFIG_DEVFREQ_THERMAL=y' "$OBJ_DIR/.config" || die "CONFIG_DEVFREQ_THERMAL 不是 =y（GPU 温控依赖，见 fragments/90-devfreq-thermal.config）"
   log "config ready: $(grep -c '=y$' "$OBJ_DIR/.config") =y symbols, EXT4=y, EFI_STUB=$(grep -c '^CONFIG_EFI_STUB=y$' "$OBJ_DIR/.config")"
 }
 

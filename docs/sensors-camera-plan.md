@@ -69,6 +69,8 @@ disabling the node alone leaves the unbound remote blocking CAMSS async completi
 |---|---|
 | Driver match | `0003-ov13b10-dt-match.patch` adds the OF match; `ov13b10 20-0010` appears in the media graph |
 | Depth removal | `0004-elish-depth-detach.patch`; both panels share the dtsi, and this does not make the depth camera work |
+| Rotation fix | `0008-elish-camera-rotation-landscape.patch` (B-204): rear OV13B10 `rotation = <0>`, front OV8856 `rotation = <180>` — with upstream `rotation = <270>` Snapshot rendered sideways portrait previews via PipeWire's `image-orientation` tag |
+| Flip controls hidden | `0009-ov8856-ov13b10-drop-flip-controls.patch` (B-204): drops `V4L2_CID_HFLIP`/`VFLIP` from both drivers so libcamera never programs sensor flips (OV8856 vflip breaks its ≥1920x1080 modes) |
 | Frame capture | `elish-cam-raw` resolves csiphy/csid/rdi/video from the media graph, sets the format, links the pipeline and captures |
 | libcamera | needs `cma=256M` on the cmdline and the `/dev/dma_heap/linux,cma` alias (created by tmpfiles) |
 
