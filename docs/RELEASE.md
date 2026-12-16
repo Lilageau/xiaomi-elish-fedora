@@ -75,6 +75,7 @@ v20261215 (first public release, Linux 7.2.0):
 |-------|------|--------|
 | `xiaomi-elish-fedora45-20261215.7z.001` | 1.88 GiB | `ee0d9a440b48d16c57ca1c72c33b0fd4f678591cded6bfff76f4946957ac97e6` |
 | `xiaomi-elish-fedora45-20261215.7z.sha256` | — | volume checksum manifest |
+| `SHA256SUMS` | — | in-package file manifest (also shipped inside the archive) |
 
 > **Incremental update from v20261215 (7.2.0)**: download the `update.tar.gz` asset
 > (not part of the 7z image package), push it to the device and run `update.sh` as
