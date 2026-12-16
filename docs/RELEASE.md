@@ -33,7 +33,7 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
   in `/usr/share/dnf5/repos.d/`, metalink auto-picks a throttled mirror like qlu →
   HTTP 429 stalls GNOME Software). Verified in the rebuilt rootfs.img.
 
-## What's new in 20261215 (Linux 7.2.0)
+## What's new in 20261215 (first public release, Linux 7.2.0)
 
 - **Root filesystem btrfs → ext4.** btrfs small-write + fsync write amplification can hit
   20–32× on flash; ext4 stays ~4× on small writes / ~1× on large writes, which materially
@@ -43,7 +43,7 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
 - f2fs module removed as legacy cleanup; btrfs is **kept built-in (=y)** purely as a
   rollback safety net in case a future ext4 migration is ever needed.
 - First-boot auto-grow via `x-systemd.growfs` (online `resize2fs`) — no initramfs hook needed.
-- **Full rebuild (republished within 20261215)** — kernel, rootfs, esp **and** u-boot all
+- **Full rebuild (single build)** — kernel, rootfs, esp **and** u-boot all
   rebuilt so every pending fix is baked in:
   - U-Boot patch 0002 (systemd-boot-first): the independent path `\EFI\systemd\systemd-bootaa64.efi` is tried before the fallback file, so Windows bcdboot overwriting `\EFI\BOOT\BOOTAA64.EFI` won't break Linux boot (WOA three-boot ready on the boot-chain side; the Windows system itself is still to be introduced — see `docs/引导路径改造方案.md`).
   - U-Boot patches 0003–0005: landscape console rotation, volume-key fix (PMIC pull-up + release flag), neutral SMBIOS model.
@@ -54,8 +54,9 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
   - mpv HDR config moved to system-wide `/etc/mpv/mpv.conf`.
   - initramfs cleanup: leftover `/boot` initramfs (~88 MiB) removed from the image.
 
-> Version scheme: one release per build date. v20261215 = Linux 7.2.0 era; v20261216 =
-> Linux 7.3.8 era. Devices still on 20261215 can update incrementally (see README §6 Updating).
+> Version scheme: one release per build date. **v20261215 is the first public release**
+> (Linux 7.2.0 era); v20261216 = Linux 7.3.8 era. Devices still on 20261215 can update
+> incrementally (see README §6 Updating).
 
 ## Download
 
@@ -67,6 +68,13 @@ Native 7-Zip volume (single volume, under GitHub's 2 GiB single-file limit):
 | `xiaomi-elish-fedora45-20261216.7z.sha256` | — | volume checksum manifest |
 | `xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz` | 112.6 MiB | `54f3860b2ebd70cbd56c3946c3e43a2de02ecf1d9e4151c6a30f6043b98a43d9` |
 | `xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz.sha256` | — | checksum manifest |
+
+v20261215 (first public release, Linux 7.2.0):
+
+| Asset | Size | sha256 |
+|-------|------|--------|
+| `xiaomi-elish-fedora45-20261215.7z.001` | 1.88 GiB | `ee0d9a440b48d16c57ca1c72c33b0fd4f678591cded6bfff76f4946957ac97e6` |
+| `xiaomi-elish-fedora45-20261215.7z.sha256` | — | volume checksum manifest |
 
 > **Incremental update from v20261215 (7.2.0)**: download the `update.tar.gz` asset
 > (not part of the 7z image package), push it to the device and run `update.sh` as
@@ -103,13 +111,13 @@ Rebuildable on any Linux machine — see `README.md` and the `build-*.sh` script
 
 **20261216 更新（当前，Linux 7.3.8）**：内核源码同步到 elish-7.3.8（mainline v7.3.8 + SM8250 delta），补丁从 7 个增至 9 个（20261215 为 Linux 7.2.0 + 7 补丁）。四项跟进全部并入：① **HDR tone-map 真正生效**（0006 补丁替换为修复版 B-197/B-200/B-201：20261215 版在 `swap_state()` 后 `crtc_state->state` 为 NULL，PCC/GC 从未写入硬件；现显式传入 commit state，并加入 per-CRTC LUT 缓存与 DSPP 预留；运行时开关 `msm.hdr_curve`）；② **相机方向修复**（新增 0008/0009，B-204：后摄 OV13B10 `rotation=0`、前摄 OV8856 `rotation=180`，原 270 导致 Snapshot 横向竖拍预览；并隐藏 HFLIP/VFLIP 控件避免 libcamera 翻转传感器打断 OV8856 高分辨率出流）；③ **GPU 温控启用**（`CONFIG_DEVFREQ_THERMAL=y`，B-196：GPU 注册为 devfreq cooling device，DTS 85°C passive trip 可真正降频）；④ **mesa-turnip 可选组件**（`build-rootfs.sh --with-turnip` 编译固定 Mesa main 快照的 Turnip Vulkan ICD，仅替换两个文件、不动 GL/EGL，默认镜像不含，见 `docs/gpu-turnip.md`）。另：dnf 默认源已固定为 USTC 国内镜像（Fedora 45 用 dnf5，repo 文件在 `/usr/share/dnf5/repos.d/`，metalink 自动选中的 qlu 等节点会限流 429、导致软件商店一直转圈），已在重建的 rootfs.img 中实测生效。
 
-**20261215 更新（Linux 7.2.0）**：根文件系统由 btrfs 迁移为 ext4。btrfs 小写入 + fsync 的写放大在闪存上可达 20–32×，而 ext4 小写入约 4×、大写入约 1×，可明显降低 NAND 磨损、延长闪存寿命，且 `fstrim`/discard 支持完善。ext4 保留块由 5% 降为 1%（`mkfs.ext4 -m 1`），esp 引导参数改为 `rootfstype=ext4`。移除遗留的 f2fs 模块，btrfs 仍内置（=y）仅作回退保险。首次启动由 `x-systemd.growfs` 在线 `resize2fs` 自动扩容。本版期内**完整重编一次**：内核、rootfs、esp、u-boot 全部重编，此前待生效的修复全部并入——U-Boot 补丁 0002（systemd-boot 优先：独立路径 `\EFI\systemd\systemd-bootaa64.efi` 优先 + 规范路径回退，WOA 三启动引导链侧就绪、Windows 系统本体待引入，见 `docs/引导路径改造方案.md`）与 0003–0005（横屏引导菜单、音量键修复、SMBIOS 型号中性化）、防砖 slot 显式标记 `_b`、Landlock LSM（`CONFIG_SECURITY_LANDLOCK=y`）、libgtop arm64 型号回退 lscpu、ESP 双面板容错 + 契约校验、mpv HDR 系统级配置、initramfs 残留清理。
+**20261215 更新（首个公开发布版本，Linux 7.2.0）**：根文件系统由 btrfs 迁移为 ext4。btrfs 小写入 + fsync 的写放大在闪存上可达 20–32×，而 ext4 小写入约 4×、大写入约 1×，可明显降低 NAND 磨损、延长闪存寿命，且 `fstrim`/discard 支持完善。ext4 保留块由 5% 降为 1%（`mkfs.ext4 -m 1`），esp 引导参数改为 `rootfstype=ext4`。移除遗留的 f2fs 模块，btrfs 仍内置（=y）仅作回退保险。首次启动由 `x-systemd.growfs` 在线 `resize2fs` 自动扩容。本版**完整重编一次**：内核、rootfs、esp、u-boot 全部重编，此前待生效的修复全部并入——U-Boot 补丁 0002（systemd-boot 优先：独立路径 `\EFI\systemd\systemd-bootaa64.efi` 优先 + 规范路径回退，WOA 三启动引导链侧就绪、Windows 系统本体待引入，见 `docs/引导路径改造方案.md`）与 0003–0005（横屏引导菜单、音量键修复、SMBIOS 型号中性化）、防砖 slot 显式标记 `_b`、Landlock LSM（`CONFIG_SECURITY_LANDLOCK=y`）、libgtop arm64 型号回退 lscpu、ESP 双面板容错 + 契约校验、mpv HDR 系统级配置、initramfs 残留清理。
 
-> 版本号规则：一个构建日期一个版本。v20261215 = Linux 7.2.0 时代；v20261216 = Linux 7.3.8 时代。
+> 版本号规则：一个构建日期一个版本。**v20261215 为首个公开发布版本**（Linux 7.2.0 时代）；v20261216 = Linux 7.3.8 时代。
 > 仍在 20261215 的设备可增量更新（见 README §六），无需全量重刷。
 
 - 启动链：`ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4)`
 - 内核：Linux 7.3.8（elish-7.3.8 源码 + 9 设备补丁 + ext4 内置 + 蓝牙 + EFI stub，btrfs 保留内置，f2fs 已移除）
 - 双启动：slot A = Android 兜底，slot B = Linux，启动失败自动回退
 
-压缩包为 7-Zip 单卷（1.94 GiB），解压 `.001` 即可。另有**增量更新包** `xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz`（112.6 MiB，独立资产、不在 7z 镜像包内）：给 v20261215（7.2.0）设备增量升到 7.3.8——推送到设备后 root 运行 `update.sh`，自动装模块 + 挂载 esp 换内核件（先备份）+ USTC 换源，**不重刷 rootfs、/home 与已装软件保留**。安装三步：分区（Recovery 里用 `tools/parted` 从 userdata 切出 esp + linux）→ 刷机（Windows 双击 `scripts/flash.bat`）→ 启动（`fastboot set_active b` 进 Linux）。完整教程见 `docs/安装指南.md`。许可证：**GPL-2.0**。
+压缩包为 7-Zip 单卷（1.94 GiB），解压 `.001` 即可。首个公开发布版本 v20261215（Linux 7.2.0）的镜像包 `xiaomi-elish-fedora45-20261215.7z.001`（1.88 GiB，sha256 `ee0d9a44…c97e6`）在对应 Release 页归档。另有**增量更新包** `xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz`（112.6 MiB，独立资产、不在 7z 镜像包内）：给 v20261215（7.2.0）设备增量升到 7.3.8——推送到设备后 root 运行 `update.sh`，自动装模块 + 挂载 esp 换内核件（先备份）+ USTC 换源，**不重刷 rootfs、/home 与已装软件保留**。安装三步：分区（Recovery 里用 `tools/parted` 从 userdata 切出 esp + linux）→ 刷机（Windows 双击 `scripts/flash.bat`）→ 启动（`fastboot set_active b` 进 Linux）。完整教程见 `docs/安装指南.md`。许可证：**GPL-2.0**。

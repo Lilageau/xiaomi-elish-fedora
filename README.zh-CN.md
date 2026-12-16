@@ -162,7 +162,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 
 ---
 
-## 五、已知状态（2026-12-15）
+## 五、已知状态（2026-12-16）
 
 - ✅ 启动链（U-Boot / ESP / rootfs）三件产物可构建、已校验
 - ✅ 内核（9 补丁 + ext4 内置 + 蓝牙补全 + THP；btrfs 保留内置、f2fs 已移除）编译完成
@@ -172,7 +172,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
   编译安装；Arch 专属文件已由 rsync 排除
 - ✅ ESP：引导项 `rootfstype=ext4`；systemd-boot 同时写入回退路径（`\EFI\BOOT\BOOTAA64.EFI`）与独立路径（`\EFI\systemd\systemd-bootaa64.efi`）
 - ✅ initramfs：含面板模块 + GPU 早期固件，排除触控/remoteproc
-- ✅ 版本号按构建日期区分：**v20261215**（Linux 7.2.0：ext4 迁移 + 完整重编修复集）与 **v20261216**（Linux 7.3.8：内核同步 + 四项跟进 + USTC 国内源，当前版）各自独立发版；7z + sha256 清单随版生成、flash.bat 校验值已同步
+- ✅ 版本号按构建日期区分：**v20261215**（首个公开发布版本，Linux 7.2.0：ext4 迁移 + 完整重编修复集）与 **v20261216**（Linux 7.3.8：内核同步 + 四项跟进 + USTC 国内源，当前版）各自独立发版；7z + sha256 清单随版生成、flash.bat 校验值已同步
 - ✅ Landlock LSM 本次构建已启用（CONFIG_SECURITY_LANDLOCK=y；Flatpak 沙箱加固）
 - ✅ schedplace 已评估、有意不移植：纯体验优化（线程放置微调），内核 EAS（ENERGY_MODEL/schedutil）已兜底，非必需
 - ✅ 防砖 slot 标记已修复：elish-mark-boot 显式传 slot _b（无参数 qbootctl 会回退 GPT active bit，可能标记到 Android 的 slot）

@@ -165,7 +165,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 
 ---
 
-## 5. Current status (2026-12-15)
+## 5. Current status (2026-12-16)
 
 - ✅ Boot chain (U-Boot / ESP / rootfs) — all three artifacts build and are checksum-verified
 - ✅ Kernel (9 patches + ext4 built-in + bluetooth + THP; btrfs kept built-in, f2fs removed) compiles
@@ -175,7 +175,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
   iio-sensor-proxy / hexagonrpcd) compiled & installed; Arch-only files excluded on rsync
 - ✅ ESP: `rootfstype=ext4` in the loader entry; systemd-boot written to both the fallback path (`\EFI\BOOT\BOOTAA64.EFI`) and an independent path (`\EFI\systemd\systemd-bootaa64.efi`)
 - ✅ initramfs: panel module + early GPU firmware included, touch/remoteproc excluded
-- ✅ Versioning by build date: **v20261215** (Linux 7.2.0: ext4 migration + full-rebuild fix set) and **v20261216** (Linux 7.3.8: kernel sync + four follow-ups + USTC mirror, current) are separate releases; 7z + sha256 manifests generated per release, flash.bat checksums synced
+- ✅ Versioning by build date: **v20261215** (first public release, Linux 7.2.0: ext4 migration + full-rebuild fix set) and **v20261216** (Linux 7.3.8: kernel sync + four follow-ups + USTC mirror, current) are separate releases; 7z + sha256 manifests generated per release, flash.bat checksums synced
 - ✅ Landlock LSM enabled in this build (CONFIG_SECURITY_LANDLOCK=y; Flatpak sandbox hardening)
 - ✅ schedplace evaluated and deliberately skipped: pure UX tuning (thread placement); the kernel's EAS (ENERGY_MODEL/schedutil) already covers placement, non-essential
 - ✅ Anti-brick slot marking fixed: `elish-mark-boot` now passes slot _b explicitly (a no-arg `qbootctl` falls back to the GPT active bit and could mark Android's slot)

@@ -281,9 +281,11 @@ After flashing with `set_active b`, `fastboot reboot` boots into Fedora.
 | Device capabilities | test touch/bluetooth/Wi-Fi/sensors/audio one by one | see below |
 
 > **Device capabilities (touch/bluetooth/Wi-Fi/sensors/audio)**: the firmware tree, `elish-*`
-> userspace services, and sensor local packages are all injected in this rootfs and expected to work,
-> but this is a **first real-device flash** — verify each one. If a device misbehaves, trace it with
-> `docs/Technical-Roadmap.md` (kernel patches / cmdline / module order / firmware tree / services).
+> userspace services, and sensor local packages are all injected in this rootfs and were verified
+> on-device (2026-12-15~16): touch / Wi-Fi / Bluetooth / camera / charging / suspend+resume /
+> audio / ambient-light sensor / HDR all working (auto-rotation still to confirm). If a device
+> misbehaves, trace it with `docs/Technical-Roadmap.md` (kernel patches / cmdline / module order /
+> firmware tree / services).
 
 ---
 
