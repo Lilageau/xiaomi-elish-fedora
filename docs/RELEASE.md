@@ -9,7 +9,31 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
 - Root filesystem: ext4 (migrated from btrfs, first-boot auto-grow)
 - Dual-boot: slot A = Android fallback, slot B = Linux; auto rollback on boot failure
 
-## What's new in 20261215
+## What's new in 20261216 (current, Linux 7.3.8)
+
+- **Kernel synced to Linux 7.3.8** (elish-7.3.8 source + 9 device patches; 20261215
+  shipped Linux 7.2.0 + 7 patches). Patch 0006 replaced with the fixed HDR tone-map
+  revision; new patches 0008/0009 for camera orientation.
+- **HDR tone-map actually works now** (patch 0006 fixed, B-197/B-200/B-201): the 20261215
+  revision never programmed PCC/GC on the device (`crtc_state->state` is NULL after
+  `swap_state()`). The fix passes the commit state explicitly, adds per-CRTC LUT caching
+  and DSPP reservation at modeset. Runtime knob: `msm.hdr_curve` (0 off / 1 100-nit /
+  2 203-nit / 3 inverted).
+- **Camera orientation fixed** (new patches 0008/0009, B-204): rear OV13B10
+  `rotation = <0>`, front OV8856 `rotation = <180>` (was 270 — Snapshot rendered
+  sideways portrait previews), and `HFLIP`/`VFLIP` controls hidden from libcamera
+  (OV8856 vflip breaks ≥1080p streaming).
+- **GPU thermal throttling enabled** (`CONFIG_DEVFREQ_THERMAL=y`, B-196): the GPU now
+  registers as a devfreq cooling device, so the 85 °C passive trips in the DTS can
+  actually lower GPU frequency. Verified via `emul_temp` on Arch (670 → 587 MHz).
+- **mesa-turnip opt-in** (`build-rootfs.sh --with-turnip`): builds a pinned Mesa main
+  Turnip (freedreno Vulkan) ICD for Adreno 650 testing without touching the GL/EGL
+  stack; default images do not include it. See `docs/gpu-turnip.md`.
+- **dnf default repos pinned to the USTC mirror** (Fedora 45 uses dnf5; repo files live
+  in `/usr/share/dnf5/repos.d/`, metalink auto-picks a throttled mirror like qlu →
+  HTTP 429 stalls GNOME Software). Verified in the rebuilt rootfs.img.
+
+## What's new in 20261215 (Linux 7.2.0)
 
 - **Root filesystem btrfs → ext4.** btrfs small-write + fsync write amplification can hit
   20–32× on flash; ext4 stays ~4× on small writes / ~1× on large writes, which materially
@@ -19,8 +43,8 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
 - f2fs module removed as legacy cleanup; btrfs is **kept built-in (=y)** purely as a
   rollback safety net in case a future ext4 migration is ever needed.
 - First-boot auto-grow via `x-systemd.growfs` (online `resize2fs`) — no initramfs hook needed.
-- **Republished 20261215** — this release overwrites the earlier 1215 build with a full
-  rebuild so every pending fix is baked in (kernel, rootfs, esp **and** u-boot all rebuilt):
+- **Full rebuild (republished within 20261215)** — kernel, rootfs, esp **and** u-boot all
+  rebuilt so every pending fix is baked in:
   - U-Boot patch 0002 (systemd-boot-first): the independent path `\EFI\systemd\systemd-bootaa64.efi` is tried before the fallback file, so Windows bcdboot overwriting `\EFI\BOOT\BOOTAA64.EFI` won't break Linux boot (WOA three-boot ready on the boot-chain side; the Windows system itself is still to be introduced — see `docs/引导路径改造方案.md`).
   - U-Boot patches 0003–0005: landscape console rotation, volume-key fix (PMIC pull-up + release flag), neutral SMBIOS model.
   - Anti-brick: `elish-mark-boot` passes slot `_b` explicitly (no-arg `qbootctl` could fall back to the GPT active bit and mark Android's slot).
@@ -29,23 +53,9 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
   - ESP dual-panel fallback: both panel DTBs + 4 loader entries ship in every image, with a build-time contract check (`root=PARTLABEL=linux` + `rootfstype=ext4` + panel DTB).
   - mpv HDR config moved to system-wide `/etc/mpv/mpv.conf`.
   - initramfs cleanup: leftover `/boot` initramfs (~88 MiB) removed from the image.
-- **Republished again (same 20261215 tag, full rebuild)** — four follow-ups synced from
-  upstream Arch work land in this build:
-  - **HDR tone-map actually works now** (patch 0006 fixed, B-197/B-200/B-201): the previous
-    revision never programmed PCC/GC on the device (`crtc_state->state` is NULL after
-    `swap_state()`). The fix passes the commit state explicitly, adds per-CRTC LUT caching
-    and DSPP reservation at modeset. Runtime knob: `msm.hdr_curve` (0 off / 1 100-nit /
-    2 203-nit / 3 inverted).
-  - **Camera orientation fixed** (new patches 0008/0009, B-204): rear OV13B10
-    `rotation = <0>`, front OV8856 `rotation = <180>` (was 270 — Snapshot rendered
-    sideways portrait previews), and `HFLIP`/`VFLIP` controls hidden from libcamera
-    (OV8856 vflip breaks ≥1080p streaming).
-  - **GPU thermal throttling enabled** (`CONFIG_DEVFREQ_THERMAL=y`, B-196): the GPU now
-    registers as a devfreq cooling device, so the 85 °C passive trips in the DTS can
-    actually lower GPU frequency. Verified via `emul_temp` on Arch (670 → 587 MHz).
-  - **mesa-turnip opt-in** (`build-rootfs.sh --with-turnip`): builds a pinned Mesa main
-    Turnip (freedreno Vulkan) ICD for Adreno 650 testing without touching the GL/EGL
-    stack; default images do not include it. See `docs/gpu-turnip.md`.
+
+> Version scheme: one release per build date. v20261215 = Linux 7.2.0 era; v20261216 =
+> Linux 7.3.8 era. Devices still on 20261215 can update incrementally (see README §6 Updating).
 
 ## Download
 
@@ -53,17 +63,17 @@ Native 7-Zip volume (single volume, under GitHub's 2 GiB single-file limit):
 
 | Asset | Size | sha256 |
 |-------|------|--------|
-| `xiaomi-elish-fedora45-20261215.7z.001` | 1.94 GiB | `e6f77c2a9686cbf6ff5b25b4c677f1795719df809ecec62c2377f67546832410` |
-| `xiaomi-elish-fedora45-20261215.7z.sha256` | — | volume checksum manifest |
+| `xiaomi-elish-fedora45-20261216.7z.001` | 1.94 GiB | `5086911f845f657d4526945c4ad2c34891ed946c6dfb3fa1a9f26aaee219f858` |
+| `xiaomi-elish-fedora45-20261216.7z.sha256` | — | volume checksum manifest |
 
 ```sh
-sha256sum -c xiaomi-elish-fedora45-20261215.7z.sha256   # 1. verify volume
-7z x xiaomi-elish-fedora45-20261215.7z.001              # 2. extract
-cd xiaomi-elish-fedora45-20261215
+sha256sum -c xiaomi-elish-fedora45-20261216.7z.sha256   # 1. verify volume
+7z x xiaomi-elish-fedora45-20261216.7z.001              # 2. extract
+cd xiaomi-elish-fedora45-20261216
 sha256sum -c SHA256SUMS                                  # 3. verify all files
 ```
 
-> Windows: right-click `xiaomi-elish-fedora45-20261215.7z.001` → 7-Zip → "Extract Here".
+> Windows: right-click `xiaomi-elish-fedora45-20261216.7z.001` → 7-Zip → "Extract Here".
 
 ## Install
 
@@ -83,9 +93,12 @@ Rebuildable on any Linux machine — see `README.md` and the `build-*.sh` script
 
 把小米平板 5 Pro（elish，骁龙 870）刷成 **Fedora 45 Workstation（ext4 + GNOME）**，保留 Android 双启动。已于 2026-12-15~16 真机验证：GNOME 桌面、触摸 / Wi-Fi / 蓝牙 / 相机 / 充电 / 睡眠唤醒 / 音频 / 光线传感器 / HDR 均正常；自动旋转（加速度计）待确认。
 
-**20261215 更新**：根文件系统由 btrfs 迁移为 ext4。btrfs 小写入 + fsync 的写放大在闪存上可达 20–32×，而 ext4 小写入约 4×、大写入约 1×，可明显降低 NAND 磨损、延长闪存寿命，且 `fstrim`/discard 支持完善。ext4 保留块由 5% 降为 1%（`mkfs.ext4 -m 1`），esp 引导参数改为 `rootfstype=ext4`。移除遗留的 f2fs 模块，btrfs 仍内置（=y）仅作回退保险。首次启动由 `x-systemd.growfs` 在线 `resize2fs` 自动扩容。本版为**重新发布（覆盖早前 1215 构建）**：内核、rootfs、esp、u-boot 全部重编，此前待生效的修复全部并入——U-Boot 补丁 0002（systemd-boot 优先：独立路径 `\EFI\systemd\systemd-bootaa64.efi` 优先 + 规范路径回退，WOA 三启动引导链侧就绪、Windows 系统本体待引入，见 `docs/引导路径改造方案.md`）与 0003–0005（横屏引导菜单、音量键修复、SMBIOS 型号中性化）、防砖 slot 显式标记 `_b`、Landlock LSM（`CONFIG_SECURITY_LANDLOCK=y`）、libgtop arm64 型号回退 lscpu、ESP 双面板容错 + 契约校验、mpv HDR 系统级配置、initramfs 残留清理。
+**20261216 更新（当前，Linux 7.3.8）**：内核源码同步到 elish-7.3.8（mainline v7.3.8 + SM8250 delta），补丁从 7 个增至 9 个（20261215 为 Linux 7.2.0 + 7 补丁）。四项跟进全部并入：① **HDR tone-map 真正生效**（0006 补丁替换为修复版 B-197/B-200/B-201：20261215 版在 `swap_state()` 后 `crtc_state->state` 为 NULL，PCC/GC 从未写入硬件；现显式传入 commit state，并加入 per-CRTC LUT 缓存与 DSPP 预留；运行时开关 `msm.hdr_curve`）；② **相机方向修复**（新增 0008/0009，B-204：后摄 OV13B10 `rotation=0`、前摄 OV8856 `rotation=180`，原 270 导致 Snapshot 横向竖拍预览；并隐藏 HFLIP/VFLIP 控件避免 libcamera 翻转传感器打断 OV8856 高分辨率出流）；③ **GPU 温控启用**（`CONFIG_DEVFREQ_THERMAL=y`，B-196：GPU 注册为 devfreq cooling device，DTS 85°C passive trip 可真正降频）；④ **mesa-turnip 可选组件**（`build-rootfs.sh --with-turnip` 编译固定 Mesa main 快照的 Turnip Vulkan ICD，仅替换两个文件、不动 GL/EGL，默认镜像不含，见 `docs/gpu-turnip.md`）。另：dnf 默认源已固定为 USTC 国内镜像（Fedora 45 用 dnf5，repo 文件在 `/usr/share/dnf5/repos.d/`，metalink 自动选中的 qlu 等节点会限流 429、导致软件商店一直转圈），已在重建的 rootfs.img 中实测生效。
 
-**同标签再次覆盖重建（四项跟进并入）**：① **HDR tone-map 真正生效**（0006 补丁修复 B-197/B-200/B-201：旧版在 `swap_state()` 后 `crtc_state->state` 为 NULL，PCC/GC 从未写入硬件；现显式传入 commit state，并加入 per-CRTC LUT 缓存与 DSPP 预留；运行时开关 `msm.hdr_curve`）；② **相机方向修复**（新增 0008/0009，B-204：后摄 OV13B10 `rotation=0`、前摄 OV8856 `rotation=180`，原 270 导致 Snapshot 横向竖拍预览；并隐藏 HFLIP/VFLIP 控件避免 libcamera 翻转传感器打断 OV8856 高分辨率出流）；③ **GPU 温控启用**（`CONFIG_DEVFREQ_THERMAL=y`，B-196：GPU 注册为 devfreq cooling device，DTS 85°C passive trip 可真正降频）；④ **mesa-turnip 可选组件**（`build-rootfs.sh --with-turnip` 编译固定 Mesa main 快照的 Turnip Vulkan ICD，仅替换两个文件、不动 GL/EGL，默认镜像不含，见 `docs/gpu-turnip.md`）。
+**20261215 更新（Linux 7.2.0）**：根文件系统由 btrfs 迁移为 ext4。btrfs 小写入 + fsync 的写放大在闪存上可达 20–32×，而 ext4 小写入约 4×、大写入约 1×，可明显降低 NAND 磨损、延长闪存寿命，且 `fstrim`/discard 支持完善。ext4 保留块由 5% 降为 1%（`mkfs.ext4 -m 1`），esp 引导参数改为 `rootfstype=ext4`。移除遗留的 f2fs 模块，btrfs 仍内置（=y）仅作回退保险。首次启动由 `x-systemd.growfs` 在线 `resize2fs` 自动扩容。本版期内**完整重编一次**：内核、rootfs、esp、u-boot 全部重编，此前待生效的修复全部并入——U-Boot 补丁 0002（systemd-boot 优先：独立路径 `\EFI\systemd\systemd-bootaa64.efi` 优先 + 规范路径回退，WOA 三启动引导链侧就绪、Windows 系统本体待引入，见 `docs/引导路径改造方案.md`）与 0003–0005（横屏引导菜单、音量键修复、SMBIOS 型号中性化）、防砖 slot 显式标记 `_b`、Landlock LSM（`CONFIG_SECURITY_LANDLOCK=y`）、libgtop arm64 型号回退 lscpu、ESP 双面板容错 + 契约校验、mpv HDR 系统级配置、initramfs 残留清理。
+
+> 版本号规则：一个构建日期一个版本。v20261215 = Linux 7.2.0 时代；v20261216 = Linux 7.3.8 时代。
+> 仍在 20261215 的设备可增量更新（见 README §六），无需全量重刷。
 
 - 启动链：`ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4)`
 - 内核：Linux 7.3.8（elish-7.3.8 源码 + 9 设备补丁 + ext4 内置 + 蓝牙 + EFI stub，btrfs 保留内置，f2fs 已移除）

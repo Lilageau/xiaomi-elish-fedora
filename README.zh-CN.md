@@ -172,7 +172,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
   编译安装；Arch 专属文件已由 rsync 排除
 - ✅ ESP：引导项 `rootfstype=ext4`；systemd-boot 同时写入回退路径（`\EFI\BOOT\BOOTAA64.EFI`）与独立路径（`\EFI\systemd\systemd-bootaa64.efi`）
 - ✅ initramfs：含面板模块 + GPU 早期固件，排除触控/remoteproc
-- ✅ 已重新发布 v20261215（覆盖早前 1215 构建）：内核/rootfs/esp/u-boot 全部重编，所有待生效修复均已并入；7z + sha256 清单重新生成、flash.bat 校验值已同步
+- ✅ 版本号按构建日期区分：**v20261215**（Linux 7.2.0：ext4 迁移 + 完整重编修复集）与 **v20261216**（Linux 7.3.8：内核同步 + 四项跟进 + USTC 国内源，当前版）各自独立发版；7z + sha256 清单随版生成、flash.bat 校验值已同步
 - ✅ Landlock LSM 本次构建已启用（CONFIG_SECURITY_LANDLOCK=y；Flatpak 沙箱加固）
 - ✅ schedplace 已评估、有意不移植：纯体验优化（线程放置微调），内核 EAS（ENERGY_MODEL/schedutil）已兜底，非必需
 - ✅ 防砖 slot 标记已修复：elish-mark-boot 显式传 slot _b（无参数 qbootctl 会回退 GPT active bit，可能标记到 Android 的 slot）
@@ -183,13 +183,26 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ initramfs 清理：dracut 输出遗留的 `/boot` initramfs（约 88 MiB）已从镜像移除
 - ✅ ESP 契约校验：default 引导项存在 + 每个引导项均含 `root=PARTLABEL=linux` + `rootfstype=ext4` + 匹配的面板 DTB
 - ✅ mpv HDR 配置已迁至系统级 `/etc/mpv/mpv.conf`（不再被 `home/` 的 rsync 排除规则丢弃）
-- ✅ 四项跟进已并入（同步自 Arch 上游 2026-12-15）：HDR tone-map 修复（0006 补丁 B-197/B-200/B-201，PCC/GC 真正写入硬件，`msm.hdr_curve` 运行时开关）、相机方向修复（新增 0008/0009：后摄 rotation=0 / 前摄 180，隐藏 HFLIP/VFLIP）、GPU 温控启用（`CONFIG_DEVFREQ_THERMAL=y`，85°C passive trip 可降频）、mesa-turnip 可选组件（`--with-turnip`，默认镜像不含）
+- ✅ 四项跟进已并入（随 v20261216 发布，同步自 Arch 上游 2026-12-15）：HDR tone-map 修复（0006 补丁 B-197/B-200/B-201，PCC/GC 真正写入硬件，`msm.hdr_curve` 运行时开关）、相机方向修复（新增 0008/0009：后摄 rotation=0 / 前摄 180，隐藏 HFLIP/VFLIP）、GPU 温控启用（`CONFIG_DEVFREQ_THERMAL=y`，85°C passive trip 可降频）、mesa-turnip 可选组件（`--with-turnip`，默认镜像不含）
 - ✅ 真机验证通过（2026-12-15~16）：GNOME 桌面、触摸 / Wi-Fi / 蓝牙 / 相机 / 充电 / 睡眠唤醒 / 音频 / 光线传感器 / HDR 均正常——自动旋转（加速度计）待确认
-- ✅ dnf 默认源已固定为 USTC 国内镜像（Fedora 45 用 dnf5，repo 文件在 `/usr/share/dnf5/repos.d/`，metalink 自动选中的 qlu 等节点会限流 429、导致软件商店一直转圈）——已随 rootfs 重建生效
+- ✅ dnf 默认源已固定为 USTC 国内镜像（随 v20261216 生效；Fedora 45 用 dnf5，repo 文件在 `/usr/share/dnf5/repos.d/`，metalink 自动选中的 qlu 等节点会限流 429、导致软件商店一直转圈）——已随 rootfs 重建生效
 
 ---
 
-## 六、许可证
+## 六、从 v20261215（7.2.0）增量更新
+
+v20261216 与 v20261215 的差异只在内核/initramfs/DTB（esp 分区）和 rootfs 内容，**按改动范围分级更新，部分路径不丢数据**：
+
+| 改动范围 | 操作 | 丢不丢数据 |
+|---|---|---|
+| 内核/initramfs/DTB（v20261216 主要差异） | 只刷 esp：`fastboot flash esp esp-<面板>.img` | ✅ 不丢 |
+| rootfs（USTC 源等） | 两条路：① 设备上手动换源后继续用旧 rootfs；② 全量 `flash.bat` 重刷 | ② 丢 /home，先备份 |
+
+建议路径：解压 v20261216 包 → `adb reboot bootloader` → 只刷 esp → 重启即得 7.3.8 内核与全部设备补丁；USTC 源可按 README 状态栏的手动换源命令在设备上应用，无需全量重刷。U-Boot 未变，`boot_b` 不用动。
+
+---
+
+## 七、许可证
 
 本项目基于 [Magma-71453/xiaomi-mipad5pro-archlinuxarm](https://github.com/Magma-71453/xiaomi-mipad5pro-archlinuxarm)
 （GPL-2.0）改造，沿用 **GPL-2.0** 许可证，详见 [LICENSE](./LICENSE)。

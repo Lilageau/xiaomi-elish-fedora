@@ -175,7 +175,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
   iio-sensor-proxy / hexagonrpcd) compiled & installed; Arch-only files excluded on rsync
 - ✅ ESP: `rootfstype=ext4` in the loader entry; systemd-boot written to both the fallback path (`\EFI\BOOT\BOOTAA64.EFI`) and an independent path (`\EFI\systemd\systemd-bootaa64.efi`)
 - ✅ initramfs: panel module + early GPU firmware included, touch/remoteproc excluded
-- ✅ Release v20261215 republished (overwrites the earlier 1215 build): kernel/rootfs/esp/u-boot all rebuilt so every pending fix is now baked in; 7z + sha256 manifest regenerated and flash.bat checksums synced
+- ✅ Versioning by build date: **v20261215** (Linux 7.2.0: ext4 migration + full-rebuild fix set) and **v20261216** (Linux 7.3.8: kernel sync + four follow-ups + USTC mirror, current) are separate releases; 7z + sha256 manifests generated per release, flash.bat checksums synced
 - ✅ Landlock LSM enabled in this build (CONFIG_SECURITY_LANDLOCK=y; Flatpak sandbox hardening)
 - ✅ schedplace evaluated and deliberately skipped: pure UX tuning (thread placement); the kernel's EAS (ENERGY_MODEL/schedutil) already covers placement, non-essential
 - ✅ Anti-brick slot marking fixed: `elish-mark-boot` now passes slot _b explicitly (a no-arg `qbootctl` falls back to the GPT active bit and could mark Android's slot)
@@ -186,13 +186,30 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ initramfs cleanup: dracut output's leftover `/boot` initramfs (~88 MiB) removed from the image
 - ✅ ESP contract check: default entry present + every entry carries `root=PARTLABEL=linux` + `rootfstype=ext4` + matching panel DTB
 - ✅ mpv HDR config moved to system-wide `/etc/mpv/mpv.conf` (no longer dropped by the `home/` rsync exclude)
-- ✅ Four follow-ups landed (synced from Arch upstream 2026-12-15): HDR tone-map fix (patch 0006, B-197/B-200/B-201 — PCC/GC now actually programmed to hardware, runtime knob `msm.hdr_curve`), camera orientation fix (new patches 0008/0009: rear rotation=0 / front 180, HFLIP/VFLIP hidden), GPU thermal throttling enabled (`CONFIG_DEVFREQ_THERMAL=y`, 85 °C passive trips can now downclock), mesa-turnip opt-in (`--with-turnip`, not in default image)
+- ✅ Four follow-ups landed (shipped in v20261216, synced from Arch upstream 2026-12-15): HDR tone-map fix (patch 0006, B-197/B-200/B-201 — PCC/GC now actually programmed to hardware, runtime knob `msm.hdr_curve`), camera orientation fix (new patches 0008/0009: rear rotation=0 / front 180, HFLIP/VFLIP hidden), GPU thermal throttling enabled (`CONFIG_DEVFREQ_THERMAL=y`, 85 °C passive trips can now downclock), mesa-turnip opt-in (`--with-turnip`, not in default image)
 - ✅ On-device verified (2026-12-15~16): GNOME desktop, touch / Wi-Fi / Bluetooth / camera / charging / suspend+resume / audio / ambient-light sensor / HDR all working — auto-rotation (accelerometer) still to confirm
-- ✅ dnf default repos pinned to USTC mirror (Fedora 45 uses dnf5; repo files live in `/usr/share/dnf5/repos.d/`, metalink auto-picks a throttled mirror like qlu → HTTP 429 stalls GNOME Software) — effective in the rebuilt rootfs
+- ✅ dnf default repos pinned to USTC mirror (effective with v20261216; Fedora 45 uses dnf5; repo files live in `/usr/share/dnf5/repos.d/`, metalink auto-picks a throttled mirror like qlu → HTTP 429 stalls GNOME Software) — effective in the rebuilt rootfs
 
 ---
 
-## 6. License
+## 6. Updating from v20261215 (7.2.0)
+
+v20261216 vs v20261215 differs only in kernel/initramfs/DTB (esp partition) and rootfs
+contents — **update by scope, one path is fully data-safe**:
+
+| Scope | Action | Data |
+|---|---|---|
+| kernel/initramfs/DTB (main delta of v20261216) | flash esp only: `fastboot flash esp esp-<panel>.img` | ✅ kept |
+| rootfs (USTC mirror etc.) | either apply the manual repo-swap on-device and keep the old rootfs, or full `flash.bat` reflash | full reflash wipes /home — back up first |
+
+Suggested path: extract the v20261216 package → `adb reboot bootloader` → flash esp only →
+reboot into 7.3.8 with all device patches. USTC repos can be applied on-device with the
+manual repo-swap commands (see §5) — no full reflash needed. U-Boot is unchanged, `boot_b`
+stays untouched.
+
+---
+
+## 7. License
 
 This project is derived from [Magma-71453/xiaomi-mipad5pro-archlinuxarm](https://github.com/Magma-71453/xiaomi-mipad5pro-archlinuxarm)
 (GPL-2.0) and keeps the **GPL-2.0** license — see [LICENSE](./LICENSE).
