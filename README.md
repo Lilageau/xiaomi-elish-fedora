@@ -97,7 +97,7 @@ bash build-rootfs.sh            # add --skip-download if the image is already do
 #    --efi is optional: it auto-downloads systemd-boot and extracts it to output/efi/BOOTAA64.EFI
 bash build-esp.sh \
   --kernel  output/kernel/Image \
-  --initrd  output/initramfs/initramfs-7.2.0.img \
+  --initrd  output/initramfs/initramfs-7.3.8.img \
   --dtb-csot output/kernel/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb \
   --dtb-boe  output/kernel/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb \
   --out-dir output/esp \
@@ -145,7 +145,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 |-----------|-----------------|-----------------------|
 | Root filesystem | f2fs | ext4 (discard on) |
 | initramfs | mkinitcpio | dracut (module load ordering + early GPU firmware) |
-| Kernel | pmOS source + patches | same source + patches, with ext4/landlock/bluetooth/THP fragments (btrfs kept built-in, f2fs removed) |
+| Kernel | elish-7.3.8 source + patches | same source + patches, with ext4/landlock/bluetooth/THP fragments (btrfs kept built-in, f2fs removed) |
 | Package manager | pacman | dnf (LibreOffice and the stock kernel removed) |
 | A/B anti-brick | qbootctl | qbootctl (compiled & installed inside chroot) |
 | Sensor stack | libssc + iio-sensor-proxy + hexagonrpcd | same sources, built locally after installing deps via dnf |

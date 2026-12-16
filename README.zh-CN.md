@@ -96,7 +96,7 @@ bash build-rootfs.sh            # 已下载过可加 --skip-download 跳过镜�
 #    --efi 可省略：缺省自动下载 systemd-boot 并提取到 output/efi/BOOTAA64.EFI
 bash build-esp.sh \
   --kernel  output/kernel/Image \
-  --initrd  output/initramfs/initramfs-7.2.0.img \
+  --initrd  output/initramfs/initramfs-7.3.8.img \
   --dtb-csot output/kernel/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb \
   --dtb-boe  output/kernel/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb \
   --out-dir output/esp \
@@ -142,7 +142,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 |------|--------------|-----------------|
 | 根文件系统 | f2fs | ext4（开 discard） |
 | initramfs | mkinitcpio | dracut（模块加载顺序 + GPU 早期固件） |
-| 内核 | pmOS 源码 + 补丁 | 同源码 + 补丁，换 ext4/landlock/蓝牙/THP fragment（btrfs 保留内置、f2fs 移除） |
+| 内核 | elish-7.3.8 源码 + 补丁 | 同源码 + 补丁，换 ext4/landlock/蓝牙/THP fragment（btrfs 保留内置、f2fs 移除） |
 | 包管理 | pacman | dnf（移除 LibreOffice、官方内核） |
 | A/B 防砖 | qbootctl | qbootctl（chroot 内编译安装） |
 | 传感器栈 | libssc + iio-sensor-proxy + hexagonrpcd | 同源，dnf 安装依赖后本地编译 |

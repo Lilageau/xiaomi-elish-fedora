@@ -2,8 +2,9 @@
 # =============================================================================
 # build-kernel.sh — Fedora 版内核构建（xiaomi-elish / SM8250）
 #
-# 复用原项目 Magma-71453/xiaomi-mipad5pro-archlinuxarm 的 pmOS 内核源码、
-# 7 个补丁和基础 config，仅替换 fragments（ext4 根分区 / btrfs 保留内置 / f2fs 移除 + 蓝牙补全 + THP），
+# 复用原项目 Magma-71453/xiaomi-mipad5pro-archlinuxarm 的 elish-7.3.8 内核源码
+# （mainline v7.3.8 + SM8250 设备 delta）、7 个补丁和基础 config，
+# 仅替换 fragments（ext4 根分区 / btrfs 保留内置 / f2fs 移除 + 蓝牙补全 + THP），
 # 跳过 Arch 专属的 headers 导出和 pacman 打包。
 #
 # 产物: output/kernel/{Image, Image.gz, dtbs/qcom/*.dtb, modules.tar.zst, config-fedora, SHA256SUMS}
@@ -19,10 +20,10 @@ trap 'rc=$?; echo "[build-kernel-fedora] FAILED stage=${STAGE} rc=${rc}" >&2' ER
 REPO_DIR="${REPO_DIR:-}"
 FEDORA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-KERNEL_TAG="${KERNEL_TAG:-sm8250-7.2.0_git20261010}"
+KERNEL_TAG="${KERNEL_TAG:-elish-7.3.8}"
 KERNEL_SRC_NAME="linux-$KERNEL_TAG"
-SRC_URL="${SRC_URL:-https://gitlab.postmarketos.org/soc/qualcomm-sm8250/linux/-/archive/${KERNEL_TAG}/${KERNEL_SRC_NAME}.tar.gz}"
-KERNEL_SHA512="${KERNEL_SHA512:-05df1589411d2817fecc403402f1dea2c405c5de102bf92e23089e430fc2c623702bd778fbea5b87f70ea02e9eff7f02a7de292f895d47ff40ae88dafdfbab58}"
+SRC_URL="${SRC_URL:-https://github.com/Magma-71453/xiaomi-mipad5pro-archlinuxarm/releases/download/kernel-${KERNEL_TAG}/${KERNEL_SRC_NAME}.tar.gz}"
+KERNEL_SHA512="${KERNEL_SHA512:-3b9d89effded10222a842794a3d62a3aa47babadc95fd0fd3eb82c25e017ba8fb5efc1f3a9d8872760de2511ae3044aa8c759b89b151aa74a270fc3b54397ddf}"
 
 # 内核 base config + 补丁已 vendor 进本项目（见 vendor/kernel/），不再依赖原项目。
 CFG_IN="$FEDORA_DIR/vendor/kernel/config-postmarketos-qcom-sm8250.aarch64"

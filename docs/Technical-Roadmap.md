@@ -16,7 +16,7 @@
 |-----------|------|
 | System | Fedora 45 Workstation (aarch64), GNOME, Chinese locale, Asia/Shanghai timezone, no pre-created user |
 | Root filesystem | ext4, first-boot grow via x-systemd.growfs |
-| Kernel | pmOS sm8250-7.2.0 (LLVM build) + 7 device patches + bluetooth + ext4 built-in + EFI stub (btrfs kept built-in) |
+| Kernel | elish-7.3.8 (LLVM build) + 7 device patches + bluetooth + ext4 built-in + EFI stub (btrfs kept built-in) |
 | Boot chain | new U-Boot/ESP chain (see §2), fixing the old chain's "dnf kernel update doesn't take effect" problem |
 | Device capabilities | touch, bluetooth, Wi-Fi, speakers/mic, sensors/auto-rotate, camera, HDR, fast charging all working |
 
@@ -82,7 +82,7 @@ Reuses the pmOS kernel source + 7 patches + base config, swapping in the fragmen
 
 | Input | Notes |
 |-------|-------|
-| Source | linux-sm8250-7.2.0_git20261010 (sha512 pinned) |
+| Source | linux-elish-7.3.8 (sha512 pinned) |
 | 7 patches | vendor/kernel/patches/: TDM speaker, mic ADC, rear camera, depth-sensor detach, HDR, PQ tone-map, panel clock |
 | fragment 50-btrfs-builtin | CONFIG_BTRFS_FS=y kept built-in (fallback); root is ext4 (base config =y); f2fs removed |
 | fragment 60-bluetooth-full | adds RFCOMM/BNEP/HIDP/MSFTEXT/AOSPEXT |
@@ -118,7 +118,7 @@ early_microcode="no"
   cpio filename list, that the panel module + 3 GPU firmware files exist and that
   nt36523_ts/qcom_q6v5_pas do not.
 
-Output: output/initramfs/initramfs-7.2.0.img (87 MB gzip).
+Output: output/initramfs/initramfs-7.3.8.img (87 MB gzip).
 
 ### Stage 4: ESP image
 
