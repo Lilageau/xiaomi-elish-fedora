@@ -32,7 +32,19 @@ fedora-elish/
 ├── configs/                # 本项目自有配置（防砖服务 elish-mark-boot.service）
 ├── docs/                   # 项目文档
 │   ├── 技术路线.md         #   整体技术方案蓝图（怎么做、按什么顺序）
-│   └── 安装指南.md         #   从零到开机（分区 + 刷机 + 双启动，面向最终用户）
+│   ├── 安装指南.md         #   从零到开机（分区 + 刷机 + 双启动，面向最终用户）
+│   ├── RELEASE.md          #   发布说明与更新记录
+│   ├── 引导路径改造方案.md #   WOA 三系统引导整合方案（U-Boot 0002 + ESP 双路径）
+│   ├── 文件系统改造方案.md #   btrfs → ext4 迁移方案
+│   ├── gpu-turnip.md       #   mesa-turnip（Turnip Vulkan）opt-in 说明
+│   ├── hdr.md              #   HDR 能力发布与 PQ tone-map
+│   ├── audio.md            #   音频（TDM 扬声器 / 麦克风）
+│   ├── power-charging.md   #   电源与快充
+│   ├── network-mac.md      #   网络与 MAC
+│   ├── log2ram.md          #   日志写内存方案
+│   ├── sensors-camera-plan.md # 传感器与相机规划
+│   ├── Technical-Roadmap.md #   技术路线英文版
+│   └── Installation-Guide.md #  安装指南英文版
 ├── tools/                  # 随发布包分发的工具（git 忽略，不进仓库）
 │   ├── parted              #   aarch64 静态分区工具（手动分区时推送到平板）
 │   └── windows/            #   fastboot.exe / adb.exe + 运行库
@@ -89,7 +101,7 @@ bash scripts/build-uboot.sh
 bash build-kernel.sh
 
 # ② rootfs → output/rootfs/rootfs.img + output/initramfs/initramfs-*.img
-#   耗时最长（下载 3.2G Fedora raw + qemu 模拟编译 4 个本地包），约 40-60 分钟。
+#   耗时最长（下载 3.2G Fedora raw + qemu 模拟编译 5 个本地包），约 40-60 分钟。
 bash build-rootfs.sh            # 已下载过可加 --skip-download 跳过镜像下载
 
 # ③ ESP → output/esp/esp-csot.img
@@ -123,9 +135,10 @@ bash build-esp.sh \
   本地包补丁、U-Boot config/patch/make-bootimg.py 全部收录在 `vendor/`，不再读取原项目。
 - **大文件走网络下载**（URL + sha256 固化在脚本内，落盘前校验）：
   - Fedora 45 raw 镜像（3.2G）
-  - pmOS 内核源码 tarball（~266M，gitlab.postmarketos.org）
+  - elish-7.3.8 内核源码 tarball（~258 MiB，GitHub Magma-71453 release）
   - 设备固件归档 elish-firmware（~27M，GitHub）
-  - libssc / iio-sensor-proxy / hexagonrpc 源码
+  - libssc / iio-sensor-proxy / hexagonrpc / qbootctl / libgtop 源码
+  - （可选）mesa-turnip 源码（`--with-turnip` 时才下载）
   - GPU 固件 a650_gmu.bin / a650_sqe.fw / a650_zap.mbn
   - U-Boot v2026.10 源码（~47M）
 - **可选缓存加速**：设置 `SRC_REPO` / `REPO_DIR` 指向原项目克隆，可复用其已预热的
@@ -163,7 +176,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ Landlock LSM 本次构建已启用（CONFIG_SECURITY_LANDLOCK=y；Flatpak 沙箱加固）
 - ✅ schedplace 已评估、有意不移植：纯体验优化（线程放置微调），内核 EAS（ENERGY_MODEL/schedutil）已兜底，非必需
 - ✅ 防砖 slot 标记已修复：elish-mark-boot 显式传 slot _b（无参数 qbootctl 会回退 GPT active bit，可能标记到 Android 的 slot）
-- ✅ U-Boot 补丁 0002（systemd-boot 优先）：先试独立路径 `\EFI\systemd\systemd-bootaa64.efi`，Windows bcdboot 覆盖 `\EFI\BOOT\BOOTAA64.EFI` 后 Linux 仍可引导——WOA（Windows on ARM）三启动就绪
+- ✅ U-Boot 补丁 0002（systemd-boot 优先）：先试独立路径 `\EFI\systemd\systemd-bootaa64.efi`，Windows bcdboot 覆盖 `\EFI\BOOT\BOOTAA64.EFI` 后 Linux 仍可引导——WOA（Windows on ARM）三启动**引导链侧就绪**（Windows 系统本体待引入，见 `docs/引导路径改造方案.md`）
 - ✅ 从原项目移植 U-Boot 补丁 0003–0005：控制台旋转（横屏引导菜单）、音量键修复（PMIC 上拉 + release 标志）、SMBIOS 型号中性化
 - ✅ ESP：同时放两个面板 DTB + 4 个引导项（csot/boe × 正常/回退），刷错面板也能在引导菜单选对应项救回
 - ✅ libgtop arm64 型号补丁已生效（「关于」页处理器字段回退 lscpu 解析）
@@ -172,7 +185,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ mpv HDR 配置已迁至系统级 `/etc/mpv/mpv.conf`（不再被 `home/` 的 rsync 排除规则丢弃）
 - ✅ 四项跟进已并入（同步自 Arch 上游 2026-12-15）：HDR tone-map 修复（0006 补丁 B-197/B-200/B-201，PCC/GC 真正写入硬件，`msm.hdr_curve` 运行时开关）、相机方向修复（新增 0008/0009：后摄 rotation=0 / 前摄 180，隐藏 HFLIP/VFLIP）、GPU 温控启用（`CONFIG_DEVFREQ_THERMAL=y`，85°C passive trip 可降频）、mesa-turnip 可选组件（`--with-turnip`，默认镜像不含）
 - ✅ 真机验证通过（2026-12-15~16）：GNOME 桌面、触摸 / Wi-Fi / 蓝牙 / 相机 / 充电 / 睡眠唤醒 / 音频 / 光线传感器 / HDR 均正常——自动旋转（加速度计）待确认
-- 🟡 dnf 默认源已固定为 USTC 国内镜像（Fedora 45 用 dnf5，repo 文件在 `/usr/share/dnf5/repos.d/`，metalink 自动选中的 qlu 等节点会限流 429、导致软件商店一直转圈）——下次重编 rootfs 生效
+- ✅ dnf 默认源已固定为 USTC 国内镜像（Fedora 45 用 dnf5，repo 文件在 `/usr/share/dnf5/repos.d/`，metalink 自动选中的 qlu 等节点会限流 429、导致软件商店一直转圈）——已随 rootfs 重建生效
 
 ---
 

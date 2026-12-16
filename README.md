@@ -33,7 +33,19 @@ fedora-elish/
 ├── configs/                # project-owned configs (anti-brick service elish-mark-boot.service)
 ├── docs/                   # documentation
 │   ├── Technical-Roadmap.md    #   overall technical blueprint (how, in what order)
-│   └── Installation-Guide.md   #   zero to boot (partition + flash + dual-boot, end-user facing)
+│   ├── Installation-Guide.md   #   zero to boot (partition + flash + dual-boot, end-user facing)
+│   ├── RELEASE.md              #   release notes & changelog
+│   ├── 引导路径改造方案.md      #   WOA three-system boot integration (U-Boot 0002 + ESP dual path)
+│   ├── 文件系统改造方案.md      #   btrfs → ext4 migration plan
+│   ├── gpu-turnip.md           #   mesa-turnip (Turnip Vulkan) opt-in guide
+│   ├── hdr.md                  #   HDR capability publish & PQ tone-map
+│   ├── audio.md                #   audio (TDM speaker / microphone)
+│   ├── power-charging.md       #   power & fast charging
+│   ├── network-mac.md          #   networking & MAC
+│   ├── log2ram.md              #   log-to-RAM scheme
+│   ├── sensors-camera-plan.md  #   sensors & camera plan
+│   ├── 技术路线.md              #   Technical-Roadmap (Chinese)
+│   └── 安装指南.md              #   Installation-Guide (Chinese)
 ├── tools/                  # tools shipped with the release package (git-ignored, not in repo)
 │   ├── parted              #   aarch64 static partitioning tool (pushed to the tablet for manual partitioning)
 │   └── windows/            #   fastboot.exe / adb.exe + runtime libraries
@@ -90,7 +102,7 @@ bash scripts/build-uboot.sh
 bash build-kernel.sh
 
 # ② rootfs → output/rootfs/rootfs.img + output/initramfs/initramfs-*.img
-#    Longest step (downloads a 3.2G Fedora raw image + compiles 4 local packages under qemu), ~40-60 min.
+#    Longest step (downloads a 3.2G Fedora raw image + compiles 5 local packages under qemu), ~40-60 min.
 bash build-rootfs.sh            # add --skip-download if the image is already downloaded
 
 # ③ ESP → output/esp/esp-csot.img
@@ -125,9 +137,10 @@ This project is **self-contained** and can be rebuilt on any Linux machine:
   the upstream repo is no longer read.
 - **Large files are downloaded over the network** (URL + sha256 pinned in the scripts, verified before use):
   - Fedora 45 raw image (3.2G)
-  - pmOS kernel source tarball (~266M, gitlab.postmarketos.org)
+  - elish-7.3.8 kernel source tarball (~258 MiB, GitHub Magma-71453 release)
   - device firmware archive elish-firmware (~27M, GitHub)
-  - libssc / iio-sensor-proxy / hexagonrpc sources
+  - libssc / iio-sensor-proxy / hexagonrpc / qbootctl / libgtop sources
+  - (optional) mesa-turnip source (only downloaded with `--with-turnip`)
   - GPU firmware a650_gmu.bin / a650_sqe.fw / a650_zap.mbn
   - U-Boot v2026.10 source (~47M)
 - **Optional cache reuse**: set `SRC_REPO` / `REPO_DIR` to an upstream clone to reuse its
@@ -166,7 +179,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ Landlock LSM enabled in this build (CONFIG_SECURITY_LANDLOCK=y; Flatpak sandbox hardening)
 - ✅ schedplace evaluated and deliberately skipped: pure UX tuning (thread placement); the kernel's EAS (ENERGY_MODEL/schedutil) already covers placement, non-essential
 - ✅ Anti-brick slot marking fixed: `elish-mark-boot` now passes slot _b explicitly (a no-arg `qbootctl` falls back to the GPT active bit and could mark Android's slot)
-- ✅ U-Boot patch 0002 (systemd-boot-first): the independent path `\EFI\systemd\systemd-bootaa64.efi` is tried before the fallback file, so Windows bcdboot overwriting `\EFI\BOOT\BOOTAA64.EFI` no longer breaks Linux boot — WOA (Windows on ARM) three-boot ready
+- ✅ U-Boot patch 0002 (systemd-boot-first): the independent path `\EFI\systemd\systemd-bootaa64.efi` is tried before the fallback file, so Windows bcdboot overwriting `\EFI\BOOT\BOOTAA64.EFI` no longer breaks Linux boot — WOA (Windows on ARM) three-boot **ready on the boot-chain side** (the Windows system itself is still to be introduced; see `docs/引导路径改造方案.md`)
 - ✅ U-Boot patches 0003–0005 ported from upstream: console rotation (landscape boot menu), volume-key fix (PMIC pull-up + release flag), neutral SMBIOS model
 - ✅ ESP: ships both panel DTB + 4 loader entries (csot/boe × normal/fallback), so flashing the wrong panel can still boot via the menu
 - ✅ libgtop arm64 model-name fix active (About page Processor field falls back to lscpu)
@@ -175,7 +188,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ mpv HDR config moved to system-wide `/etc/mpv/mpv.conf` (no longer dropped by the `home/` rsync exclude)
 - ✅ Four follow-ups landed (synced from Arch upstream 2026-12-15): HDR tone-map fix (patch 0006, B-197/B-200/B-201 — PCC/GC now actually programmed to hardware, runtime knob `msm.hdr_curve`), camera orientation fix (new patches 0008/0009: rear rotation=0 / front 180, HFLIP/VFLIP hidden), GPU thermal throttling enabled (`CONFIG_DEVFREQ_THERMAL=y`, 85 °C passive trips can now downclock), mesa-turnip opt-in (`--with-turnip`, not in default image)
 - ✅ On-device verified (2026-12-15~16): GNOME desktop, touch / Wi-Fi / Bluetooth / camera / charging / suspend+resume / audio / ambient-light sensor / HDR all working — auto-rotation (accelerometer) still to confirm
-- 🟡 dnf default repos pinned to USTC mirror (Fedora 45 uses dnf5; repo files live in `/usr/share/dnf5/repos.d/`, metalink auto-picks a throttled mirror like qlu → HTTP 429 stalls GNOME Software) — takes effect on next rootfs rebuild
+- ✅ dnf default repos pinned to USTC mirror (Fedora 45 uses dnf5; repo files live in `/usr/share/dnf5/repos.d/`, metalink auto-picks a throttled mirror like qlu → HTTP 429 stalls GNOME Software) — effective in the rebuilt rootfs
 
 ---
 

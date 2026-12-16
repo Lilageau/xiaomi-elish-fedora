@@ -17,7 +17,7 @@
 | System | Fedora 45 Workstation (aarch64), GNOME, Chinese locale, Asia/Shanghai timezone, no pre-created user |
 | Root filesystem | ext4, first-boot grow via x-systemd.growfs |
 | Kernel | elish-7.3.8 (LLVM build) + 9 device patches + bluetooth + ext4 built-in + EFI stub (btrfs kept built-in) |
-| Boot chain | new U-Boot/ESP chain (see §2), fixing the old chain's "dnf kernel update doesn't take effect" problem |
+| Boot chain | U-Boot/ESP chain (see §2); kernels updated by `dnf` take effect directly |
 | Device capabilities | touch, bluetooth, Wi-Fi, speakers/mic, sensors/auto-rotate, camera, HDR, fast charging all working |
 
 ---
@@ -40,9 +40,8 @@ esp partition  (FAT32, 4096-byte sectors)
 linux partition  ── ext4 Fedora root (PARTLABEL=linux)
 ```
 
-**Key difference from the old chain**: the old chain packed kernel+DTB+initramfs into `boot_b`'s
-boot.img and let ABL load them directly; the new chain puts only U-Boot in `boot_b`, with the real
-kernel/initramfs/DTB on the esp partition, booted by U-Boot via EFI.
+**Design**: only U-Boot lives in `boot_b`; the real kernel/initramfs/DTB live on the esp
+partition and are booted by U-Boot via EFI.
 **Benefit**: changing kernel/initramfs only rewrites the esp partition and never touches `boot_b`,
 so kernels updated by `dnf` actually take effect.
 
@@ -74,11 +73,11 @@ Dependencies: stages 2,3 → stage 4; stage 5 → stages 6,7; stages 1,4,7 → s
 
 - Source: mainline U-Boot v2026.10 (qcom_defconfig + vendor/uboot/elish.config + patches)
 - Build: GNU cross toolchain (gcc-aarch64-linux-gnu + GNU ld.bfd, ld.lld must not be used)
-- Output: u-boot.img (684 KB, ARM64 Image header verified) → flashed to boot_b
+- Output: u-boot.img (664 KiB / 679,936 bytes, ARM64 Image header verified) → flashed to boot_b
 
 ### Stage 2: Kernel
 
-Reuses the pmOS kernel source + 9 patches + base config, swapping in the fragments:
+Reuses the elish-7.3.8 kernel source (mainline v7.3.8 + SM8250 delta) + 9 patches + base config, swapping in the fragments:
 
 | Input | Notes |
 |-------|-------|

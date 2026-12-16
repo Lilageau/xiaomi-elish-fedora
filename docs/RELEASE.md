@@ -21,7 +21,7 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
 - First-boot auto-grow via `x-systemd.growfs` (online `resize2fs`) — no initramfs hook needed.
 - **Republished 20261215** — this release overwrites the earlier 1215 build with a full
   rebuild so every pending fix is baked in (kernel, rootfs, esp **and** u-boot all rebuilt):
-  - U-Boot patch 0002 (systemd-boot-first): the independent path `\EFI\systemd\systemd-bootaa64.efi` is tried before the fallback file, so Windows bcdboot overwriting `\EFI\BOOT\BOOTAA64.EFI` won't break Linux boot (WOA three-boot ready).
+  - U-Boot patch 0002 (systemd-boot-first): the independent path `\EFI\systemd\systemd-bootaa64.efi` is tried before the fallback file, so Windows bcdboot overwriting `\EFI\BOOT\BOOTAA64.EFI` won't break Linux boot (WOA three-boot ready on the boot-chain side; the Windows system itself is still to be introduced — see `docs/引导路径改造方案.md`).
   - U-Boot patches 0003–0005: landscape console rotation, volume-key fix (PMIC pull-up + release flag), neutral SMBIOS model.
   - Anti-brick: `elish-mark-boot` passes slot `_b` explicitly (no-arg `qbootctl` could fall back to the GPT active bit and mark Android's slot).
   - Landlock LSM enabled (`CONFIG_SECURITY_LANDLOCK=y`) for Flatpak sandbox hardening.
@@ -83,7 +83,7 @@ Rebuildable on any Linux machine — see `README.md` and the `build-*.sh` script
 
 把小米平板 5 Pro（elish，骁龙 870）刷成 **Fedora 45 Workstation（ext4 + GNOME）**，保留 Android 双启动。已于 2026-12-15~16 真机验证：GNOME 桌面、触摸 / Wi-Fi / 蓝牙 / 相机 / 充电 / 睡眠唤醒 / 音频 / 光线传感器 / HDR 均正常；自动旋转（加速度计）待确认。
 
-**20261215 更新**：根文件系统由 btrfs 迁移为 ext4。btrfs 小写入 + fsync 的写放大在闪存上可达 20–32×，而 ext4 小写入约 4×、大写入约 1×，可明显降低 NAND 磨损、延长闪存寿命，且 `fstrim`/discard 支持完善。ext4 保留块由 5% 降为 1%（`mkfs.ext4 -m 1`），esp 引导参数改为 `rootfstype=ext4`。移除遗留的 f2fs 模块，btrfs 仍内置（=y）仅作回退保险。首次启动由 `x-systemd.growfs` 在线 `resize2fs` 自动扩容。本版为**重新发布（覆盖早前 1215 构建）**：内核、rootfs、esp、u-boot 全部重编，此前待生效的修复全部并入——U-Boot 补丁 0002（systemd-boot 优先：独立路径 `\EFI\systemd\systemd-bootaa64.efi` 优先 + 规范路径回退，兼容 WOA 三启动）与 0003–0005（横屏引导菜单、音量键修复、SMBIOS 型号中性化）、防砖 slot 显式标记 `_b`、Landlock LSM（`CONFIG_SECURITY_LANDLOCK=y`）、libgtop arm64 型号回退 lscpu、ESP 双面板容错 + 契约校验、mpv HDR 系统级配置、initramfs 残留清理。
+**20261215 更新**：根文件系统由 btrfs 迁移为 ext4。btrfs 小写入 + fsync 的写放大在闪存上可达 20–32×，而 ext4 小写入约 4×、大写入约 1×，可明显降低 NAND 磨损、延长闪存寿命，且 `fstrim`/discard 支持完善。ext4 保留块由 5% 降为 1%（`mkfs.ext4 -m 1`），esp 引导参数改为 `rootfstype=ext4`。移除遗留的 f2fs 模块，btrfs 仍内置（=y）仅作回退保险。首次启动由 `x-systemd.growfs` 在线 `resize2fs` 自动扩容。本版为**重新发布（覆盖早前 1215 构建）**：内核、rootfs、esp、u-boot 全部重编，此前待生效的修复全部并入——U-Boot 补丁 0002（systemd-boot 优先：独立路径 `\EFI\systemd\systemd-bootaa64.efi` 优先 + 规范路径回退，WOA 三启动引导链侧就绪、Windows 系统本体待引入，见 `docs/引导路径改造方案.md`）与 0003–0005（横屏引导菜单、音量键修复、SMBIOS 型号中性化）、防砖 slot 显式标记 `_b`、Landlock LSM（`CONFIG_SECURITY_LANDLOCK=y`）、libgtop arm64 型号回退 lscpu、ESP 双面板容错 + 契约校验、mpv HDR 系统级配置、initramfs 残留清理。
 
 **同标签再次覆盖重建（四项跟进并入）**：① **HDR tone-map 真正生效**（0006 补丁修复 B-197/B-200/B-201：旧版在 `swap_state()` 后 `crtc_state->state` 为 NULL，PCC/GC 从未写入硬件；现显式传入 commit state，并加入 per-CRTC LUT 缓存与 DSPP 预留；运行时开关 `msm.hdr_curve`）；② **相机方向修复**（新增 0008/0009，B-204：后摄 OV13B10 `rotation=0`、前摄 OV8856 `rotation=180`，原 270 导致 Snapshot 横向竖拍预览；并隐藏 HFLIP/VFLIP 控件避免 libcamera 翻转传感器打断 OV8856 高分辨率出流）；③ **GPU 温控启用**（`CONFIG_DEVFREQ_THERMAL=y`，B-196：GPU 注册为 devfreq cooling device，DTS 85°C passive trip 可真正降频）；④ **mesa-turnip 可选组件**（`build-rootfs.sh --with-turnip` 编译固定 Mesa main 快照的 Turnip Vulkan ICD，仅替换两个文件、不动 GL/EGL，默认镜像不含，见 `docs/gpu-turnip.md`）。
 
