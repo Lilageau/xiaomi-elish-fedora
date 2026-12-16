@@ -1,0 +1,69 @@
+# 增量更新包：@@FROM@@ → @@TO@@
+
+把 **@@FROM@@（内核 @@KFROM@@）** 的设备增量更新到 **@@TO@@（内核 @@KTO@@）**，
+不需要全量重刷 rootfs，**个人文件与已装软件全部保留**。
+
+## 包内容
+
+| 文件 | 作用 |
+|------|------|
+| `update.sh` | 设备端一键更新脚本（root 运行） |
+| `boot/` | 新内核件：`vmlinuz` + `initramfs.img` + 双面板 DTB（写入 esp 分区） |
+| `modules.tar.zst` | 内核模块 @@KTO@@（解压到 `/lib/modules/`） |
+| `rootfs-delta/dnf5-repos/` | dnf 源 USTC 配置（已换过源则自动跳过） |
+| `SHA256SUMS` | 包内文件校验（脚本自动执行） |
+
+更新只动三处：内核模块、esp 分区内的 4 个内核件、dnf 源配置。
+旧 @@KFROM@@ 模块保留、内核件自动备份，可回滚。
+
+## 前置条件
+
+- 设备已刷 **@@FROM@@**（内核 @@KFROM@@），并已能进入 Fedora 桌面/终端
+- 电脑有 `adb`；设备已 root（终端里 `su` 或用 `sudo`）
+- 设备上有 `zstd`（缺失时 `dnf -y install zstd`）
+
+## 更新步骤（推荐：全在设备上完成）
+
+```bash
+# 1. 把包推到设备
+adb push xiaomi-elish-fedora45-@@FROM_D@@-to-@@TO_D@@-update.tar.gz /data/local/tmp/
+
+# 2. 解压并执行（root）
+adb shell su -c 'cd /data/local/tmp && \
+  tar xf xiaomi-elish-fedora45-@@FROM_D@@-to-@@TO_D@@-update.tar.gz && \
+  cd xiaomi-elish-fedora45-@@FROM_D@@-to-@@TO_D@@-update && ./update.sh'
+
+# 3. 重启生效
+adb shell su -c reboot
+```
+
+重启后 `uname -r` 应显示 **@@KTO@@**。Wi-Fi / 蓝牙 / 相机等驱动随新模块自动生效。
+
+## 备选：PC 端刷 esp + 本包只装模块
+
+如果设备端挂载 esp 失败（脚本会提示），可改走 fastboot：
+
+1. 从主发布包解出 `esp-<面板>.img`，`adb reboot bootloader` 后
+   `fastboot flash esp esp-<面板>.img`（面板选择见安装指南）
+2. 设备上执行 `./update.sh --no-kernel`（只装模块 + 换源）
+3. 重启
+
+## 回滚
+
+| 内容 | 回滚方法 |
+|------|----------|
+| 内核件 | 备份在 `/var/lib/elish-update/backup-*/boot/`，挂载 esp 覆盖回去；或 fastboot 重刷 esp |
+| 内核模块 | 无需回滚——@@KFROM@@ 模块仍保留在 `/lib/modules/@@KFROM@@` |
+| dnf 源 | 备份的 `*.repo.orig` 覆盖回去 |
+
+最彻底的回滚：用 @@FROM@@ 发布包全量重刷（`flash.bat`）。
+
+## 校验
+
+下载后在电脑上校验压缩包（`.sha256` 文件）：
+
+```bash
+sha256sum -c xiaomi-elish-fedora45-@@FROM_D@@-to-@@TO_D@@-update.tar.gz.sha256
+```
+
+脚本执行时还会自动校验包内 `SHA256SUMS`（传输损坏会拒绝执行）。

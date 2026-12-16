@@ -23,6 +23,8 @@ fedora-elish/
 ├── build-esp.sh            # ③ ESP image build (systemd-boot + kernel + initramfs + DTB)
 ├── scripts/                # build & flashing scripts
 │   ├── build-uboot.sh      #   ⓪ U-Boot build (can reuse the upstream artifact, see below)
+│   ├── build-update.sh     #   ④ incremental update package assembly (deterministic tar.gz, see §4)
+│   ├── update.sh           #   on-device incremental update script (shipped in the update package)
 │   └── flash.bat           #   Windows one-click flash (erase dtbo_b + flash boot_b/esp/linux)
 ├── vendor/                 # static assets vendored from upstream (self-contained, no upstream dependency)
 │   ├── kernel/             #   pmOS kernel base config + 9 patches
@@ -146,6 +148,11 @@ This project is **self-contained** and can be rebuilt on any Linux machine:
 - **Optional cache reuse**: set `SRC_REPO` / `REPO_DIR` to an upstream clone to reuse its
   pre-warmed download cache (kernel source, firmware archive) and skip re-downloading.
   Without it, everything downloads independently — functionally equivalent.
+- **The incremental update package is reproducible too**: `scripts/build-update.sh` assembles
+  it from git (`update.sh`) and build artifacts (kernel files/modules/USTC repo configs),
+  generates the in-package `SHA256SUMS`, and packs a **deterministic tar.gz** (fixed
+  sort order/mtime/owner) — byte-identical output for identical inputs. See the script
+  header for usage.
 
 ```sh
 # Optional: reuse the upstream cache to speed things up (acceleration only, not required)

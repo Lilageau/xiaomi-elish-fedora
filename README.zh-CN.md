@@ -22,6 +22,8 @@ fedora-elish/
 ├── build-esp.sh            # ③ ESP 镜像构建（systemd-boot + 内核 + initramfs + DTB）
 ├── scripts/                # 构建与刷机脚本
 │   ├── build-uboot.sh      #   ⓪ U-Boot 构建（可复用原项目产物，见下）
+│   ├── build-update.sh     #   ④ 增量更新包组装（确定性 tar.gz，见 §四）
+│   ├── update.sh           #   设备端增量更新脚本（随增量包分发）
 │   └── flash.bat           #   Windows 一键刷机（擦 dtbo_b + 刷 boot_b/esp/linux）
 ├── vendor/                 # 从原项目 vendor 的静态资产（本项目已自包含，不依赖原项目）
 │   ├── kernel/             #   pmOS 内核 base config + 9 个补丁
@@ -143,6 +145,9 @@ bash build-esp.sh \
   - U-Boot v2026.10 源码（~47M）
 - **可选缓存加速**：设置 `SRC_REPO` / `REPO_DIR` 指向原项目克隆，可复用其已预热的
   下载缓存（内核源码、固件归档），避免重复下载。不设置则独立下载，功能等价。
+- **增量更新包同样可复现**：`scripts/build-update.sh` 从 git（`update.sh`）与构建产物
+  （内核件/模块/USTC 源配置）组装增量包，生成包内 `SHA256SUMS` 并打**确定性 tar.gz**
+  （固定排序/mtime/owner），相同输入字节级复现。用法见脚本头部注释。
 
 ```sh
 # 可选：复用原项目缓存加速（仅加速，非必需）
