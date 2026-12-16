@@ -194,18 +194,38 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 
 ## 6. Updating from v20261215 (7.2.0)
 
-v20261216 vs v20261215 differs only in kernel/initramfs/DTB (esp partition) and rootfs
-contents — **update by scope, one path is fully data-safe**:
+**Recommended: the incremental update package**
+(`xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz`, ~112.6 MiB, a standalone
+Release asset — not inside the 7z image package). No rootfs reflash — **/home and all
+installed packages are kept**:
 
-| Scope | Action | Data |
+```bash
+# 1. push to the device
+adb push xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz /data/local/tmp/
+
+# 2. extract and run as root
+adb shell su -c 'cd /data/local/tmp && tar xf *update.tar.gz && \
+  ./xiaomi-elish-fedora45-20261215-to-20261216-update/update.sh'
+
+# 3. reboot to apply (uname -r should show 7.3.8)
+reboot
+```
+
+`update.sh` does three things, with checksum verification and backups throughout:
+
+| Step | What | Rollback |
 |---|---|---|
-| kernel/initramfs/DTB (main delta of v20261216) | flash esp only: `fastboot flash esp esp-<panel>.img` | ✅ kept |
-| rootfs (USTC mirror etc.) | either apply the manual repo-swap on-device and keep the old rootfs, or full `flash.bat` reflash | full reflash wipes /home — back up first |
+| ① modules | installs kernel modules 7.3.8 into `/lib/modules/` | old 7.2.0 modules kept, nothing to roll back |
+| ② kernel files | mounts the esp partition and replaces `/vmlinuz` `/initramfs.img` `/dtbs` (loader entries unchanged) | auto-backed-up to `/var/lib/elish-update/backup-*/boot/` |
+| ③ dnf repos | pins dnf to the USTC mirror (idempotent, skipped if already applied) | copy the backed-up `*.repo.orig` back |
 
-Suggested path: extract the v20261216 package → `adb reboot bootloader` → flash esp only →
-reboot into 7.3.8 with all device patches. USTC repos can be applied on-device with the
-manual repo-swap commands (see §5) — no full reflash needed. U-Boot is unchanged, `boot_b`
-stays untouched.
+Fallback (the script prints this if the esp mount fails): on the PC run
+`adb reboot bootloader` → `fastboot flash esp esp-<panel>.img` (panel choice in the
+Installation Guide) → then `./update.sh --no-kernel` on the device for modules + repos.
+U-Boot is unchanged, `boot_b` stays untouched.
+
+A full `flash.bat` reflash is only for resetting the system from scratch — it wipes
+/home, so back up first.
 
 ---
 

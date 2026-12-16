@@ -191,14 +191,31 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 
 ## 六、从 v20261215（7.2.0）增量更新
 
-v20261216 与 v20261215 的差异只在内核/initramfs/DTB（esp 分区）和 rootfs 内容，**按改动范围分级更新，部分路径不丢数据**：
+**推荐：用增量更新包**（`xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz`，约 112.6 MiB，Release 独立资产、不在 7z 镜像包内）。不重刷 rootfs，**/home 与已装软件全部保留**：
 
-| 改动范围 | 操作 | 丢不丢数据 |
+```bash
+# 1. 推送到设备
+adb push xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz /data/local/tmp/
+
+# 2. 解压并 root 执行
+adb shell su -c 'cd /data/local/tmp && tar xf *update.tar.gz && \
+  ./xiaomi-elish-fedora45-20261215-to-20261216-update/update.sh'
+
+# 3. 重启生效（uname -r 应显示 7.3.8）
+reboot
+```
+
+`update.sh` 自动完成三件事，全程校验与备份：
+
+| 步骤 | 内容 | 回滚 |
 |---|---|---|
-| 内核/initramfs/DTB（v20261216 主要差异） | 只刷 esp：`fastboot flash esp esp-<面板>.img` | ✅ 不丢 |
-| rootfs（USTC 源等） | 两条路：① 设备上手动换源后继续用旧 rootfs；② 全量 `flash.bat` 重刷 | ② 丢 /home，先备份 |
+| ① 装模块 | 内核模块 7.3.8 → `/lib/modules/` | 旧 7.2.0 模块保留，无需回滚 |
+| ② 换内核件 | 挂载 esp 分区替换 `/vmlinuz` `/initramfs.img` `/dtbs`（loader entries 不变） | 自动备份到 `/var/lib/elish-update/backup-*/boot/` |
+| ③ 换源 | dnf 源固化 USTC（幂等，已换过则跳过） | 备份的 `*.repo.orig` 覆盖回去 |
 
-建议路径：解压 v20261216 包 → `adb reboot bootloader` → 只刷 esp → 重启即得 7.3.8 内核与全部设备补丁；USTC 源可按 README 状态栏的手动换源命令在设备上应用，无需全量重刷。U-Boot 未变，`boot_b` 不用动。
+备选路径（esp 挂载失败时脚本会提示）：PC 端 `adb reboot bootloader` → `fastboot flash esp esp-<面板>.img`（面板选择见安装指南）→ 设备上 `./update.sh --no-kernel` 补模块与换源。U-Boot 未变，`boot_b` 不用动。
+
+全量重刷（`flash.bat`）仅在需要彻底重置系统时使用——会清空 /home，请先备份。
 
 ---
 

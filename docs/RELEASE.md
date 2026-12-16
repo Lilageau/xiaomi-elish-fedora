@@ -65,6 +65,14 @@ Native 7-Zip volume (single volume, under GitHub's 2 GiB single-file limit):
 |-------|------|--------|
 | `xiaomi-elish-fedora45-20261216.7z.001` | 1.94 GiB | `5086911f845f657d4526945c4ad2c34891ed946c6dfb3fa1a9f26aaee219f858` |
 | `xiaomi-elish-fedora45-20261216.7z.sha256` | — | volume checksum manifest |
+| `xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz` | 112.6 MiB | `54f3860b2ebd70cbd56c3946c3e43a2de02ecf1d9e4151c6a30f6043b98a43d9` |
+| `xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz.sha256` | — | checksum manifest |
+
+> **Incremental update from v20261215 (7.2.0)**: download the `update.tar.gz` asset
+> (not part of the 7z image package), push it to the device and run `update.sh` as
+> root — installs the 7.3.8 modules, swaps the kernel files on the esp partition
+> (with automatic backup) and pins dnf to the USTC mirror. Keeps /home and all
+> installed packages. See the README inside the package.
 
 ```sh
 sha256sum -c xiaomi-elish-fedora45-20261216.7z.sha256   # 1. verify volume
@@ -104,4 +112,4 @@ Rebuildable on any Linux machine — see `README.md` and the `build-*.sh` script
 - 内核：Linux 7.3.8（elish-7.3.8 源码 + 9 设备补丁 + ext4 内置 + 蓝牙 + EFI stub，btrfs 保留内置，f2fs 已移除）
 - 双启动：slot A = Android 兜底，slot B = Linux，启动失败自动回退
 
-压缩包为 7-Zip 单卷（1.94 GiB），解压 `.001` 即可。安装三步：分区（Recovery 里用 `tools/parted` 从 userdata 切出 esp + linux）→ 刷机（Windows 双击 `scripts/flash.bat`）→ 启动（`fastboot set_active b` 进 Linux）。完整教程见 `docs/安装指南.md`。许可证：**GPL-2.0**。
+压缩包为 7-Zip 单卷（1.94 GiB），解压 `.001` 即可。另有**增量更新包** `xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz`（112.6 MiB，独立资产、不在 7z 镜像包内）：给 v20261215（7.2.0）设备增量升到 7.3.8——推送到设备后 root 运行 `update.sh`，自动装模块 + 挂载 esp 换内核件（先备份）+ USTC 换源，**不重刷 rootfs、/home 与已装软件保留**。安装三步：分区（Recovery 里用 `tools/parted` 从 userdata 切出 esp + linux）→ 刷机（Windows 双击 `scripts/flash.bat`）→ 启动（`fastboot set_active b` 进 Linux）。完整教程见 `docs/安装指南.md`。许可证：**GPL-2.0**。
