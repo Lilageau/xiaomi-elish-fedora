@@ -18,27 +18,30 @@ ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4 Fedora root)
 
 ```
 fedora-elish/
-├── build-kernel.sh         # ① kernel build (Image / dtbs / modules)
-├── build-rootfs.sh         # ② rootfs build (firmware tree / services / local packages + initramfs)
-├── build-esp.sh            # ③ ESP image build (systemd-boot + kernel + initramfs + DTB)
 ├── scripts/                # build & flashing scripts
 │   ├── build-uboot.sh      #   ⓪ U-Boot build (can reuse the upstream artifact, see below)
+│   ├── scripts/build-kernel.sh     #   ① kernel build (Image / dtbs / modules)
+│   ├── scripts/build-rootfs.sh     #   ② rootfs build (firmware tree / services / local packages + initramfs)
+│   ├── scripts/build-esp.sh        #   ③ ESP image build (systemd-boot + kernel + initramfs + DTB)
 │   ├── build-update.sh     #   ④ incremental update package assembly (deterministic tar.gz, see §4)
 │   ├── update.sh           #   on-device incremental update script (shipped in the update package)
+│   ├── update-package-README.md.in # README template inside the update package
 │   └── flash.bat           #   Windows one-click flash (erase dtbo_b + flash boot_b/esp/linux)
-├── vendor/                 # static assets vendored from upstream (self-contained, no upstream dependency)
-│   ├── kernel/             #   pmOS kernel base config + 9 patches
-│   ├── rootfs/             #   elish-* device services/scripts/UCM/dconf (former configs/rootfs)
-│   ├── patches/            #   local package patches for libssc / iio-sensor-proxy
+├── vendor/                 # vendored static assets (self-contained, no upstream dependency)
+│   ├── kernel/             #   pmOS kernel base config + 12 device patches + config fragments
+│   │   ├── config-postmarketos-qcom-sm8250.aarch64
+│   │   ├── fragments/      #   Fedora kernel config fragments (ext4/btrfs-kept/landlock/bluetooth/THP/thermal/camera/debug)
+│   │   └── patches/        #   device patches 0001–0012 + series
+│   ├── rootfs/             #   elish-* device services/scripts/UCM/dconf (incl. anti-brick service elish-mark-boot.service)
+│   ├── packages/patches/   #   local package patches for libssc / iio-sensor-proxy / libgtop
+│   ├── rpm/                #   elish-libcamera-tuning (libcamera SoftISP tuning, %config(noreplace))
 │   └── uboot/              #   U-Boot config fragment + patches + make-bootimg.py
-├── fragments/              # Fedora kernel config fragments (ext4 root / btrfs kept built-in / landlock / bluetooth / THP / GPU thermal)
-├── configs/                # project-owned configs (anti-brick service elish-mark-boot.service)
 ├── docs/                   # documentation
 │   ├── Technical-Roadmap.md    #   overall technical blueprint (how, in what order)
 │   ├── Installation-Guide.md   #   zero to boot (partition + flash + dual-boot, end-user facing)
 │   ├── RELEASE.md              #   release notes & changelog
-│   ├── 引导路径改造方案.md      #   WOA three-system boot integration (U-Boot 0002 + ESP dual path)
-│   ├── 文件系统改造方案.md      #   btrfs → ext4 migration plan
+│   ├── 设计决策记录.md         #   implemented design decisions archive (three-system boot integration + btrfs→ext4)
+│   ├── 改造补丁清单.md         #   all patches & system-level changes inventory (source / date / status / implementation)
 │   ├── gpu-turnip.md           #   mesa-turnip (Turnip Vulkan) opt-in guide
 │   ├── hdr.md                  #   HDR capability publish & PQ tone-map
 │   ├── audio.md                #   audio (TDM speaker / microphone)
@@ -72,15 +75,15 @@ fedora-elish/
 - Linux (x86_64 or aarch64), **root privileges** (loop devices / chroot / mounts)
 - `bash` `curl` `git` `rsync` `python3` `sha256sum` `tar` `gzip` `xz`
 
-### build-kernel.sh (cross-compilation, clang/LLVM)
+### scripts/build-kernel.sh (cross-compilation, clang/LLVM)
 - `clang` `ld.lld` `llvm-ar` `llvm-nm` `llvm-objcopy` `pahole` `flex` `bison` `bc` `make` `perl` `dtc`
 
-### build-rootfs.sh (chroot + qemu user mode)
+### scripts/build-rootfs.sh (chroot + qemu user mode)
 - `qemu-aarch64-static` (with binfmt_misc registered)
 - `losetup` `kpartx` `mount` `btrfs` `mkfs.ext4` `depmod` (kmod package) `xz`
 - kernel module injection uses `tar --zstd` (zstd support)
 
-### build-esp.sh
+### scripts/build-esp.sh
 - `mkfs.fat` `fsck.fat` (dosfstools) `mcopy` `mdir` `mmd` (mtools)
 - `bsdtar` (libarchive-tools) or `rpm2cpio` (rpm) + `cpio` (for auto-extracting systemd-boot)
 
@@ -101,15 +104,15 @@ Run in dependency order; artifacts are written to `output/`:
 bash scripts/build-uboot.sh
 
 # ① kernel → output/kernel/{Image, Image.gz, dtbs/, modules.tar.zst, config-fedora}
-bash build-kernel.sh
+bash scripts/build-kernel.sh
 
 # ② rootfs → output/rootfs/rootfs.img + output/initramfs/initramfs-*.img
 #    Longest step (downloads a 3.2G Fedora raw image + compiles 5 local packages under qemu), ~40-60 min.
-bash build-rootfs.sh            # add --skip-download if the image is already downloaded
+bash scripts/build-rootfs.sh            # add --skip-download if the image is already downloaded
 
 # ③ ESP → output/esp/esp-csot.img
 #    --efi is optional: it auto-downloads systemd-boot and extracts it to output/efi/BOOTAA64.EFI
-bash build-esp.sh \
+bash scripts/build-esp.sh \
   --kernel  output/kernel/Image \
   --initrd  output/initramfs/initramfs-7.3.8.img \
   --dtb-csot output/kernel/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb \
@@ -156,7 +159,7 @@ This project is **self-contained** and can be rebuilt on any Linux machine:
 
 ```sh
 # Optional: reuse the upstream cache to speed things up (acceleration only, not required)
-SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
+SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash scripts/build-rootfs.sh
 ```
 
 ### Key differences from upstream
@@ -172,10 +175,10 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 
 ---
 
-## 5. Current status (2026-12-16)
+## 5. Current status (2026-12-18)
 
 - ✅ Boot chain (U-Boot / ESP / rootfs) — all three artifacts build and are checksum-verified
-- ✅ Kernel (9 patches + ext4 built-in + bluetooth + THP; btrfs kept built-in, f2fs removed) compiles
+- ✅ Kernel (12 patches + ext4 built-in + bluetooth + THP; btrfs kept built-in, f2fs removed) compiles — of which 0010–0012 (camera flash / `get_selection` / fastrpc CMA) were rebuild-verified on 2026-12-18 and take effect in the next release
 - ✅ Root filesystem migrated btrfs → ext4 (label `linux`, 1% reserved blocks, e2fsck clean)
 - ✅ rootfs customization: LibreOffice removed, qbootctl compiled (aarch64 ELF), ext4 rootfs,
   firmware tree injected, elish-* services injected, sensor local packages (libssc /
@@ -186,9 +189,9 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ Landlock LSM enabled in this build (CONFIG_SECURITY_LANDLOCK=y; Flatpak sandbox hardening)
 - ✅ schedplace evaluated and deliberately skipped: pure UX tuning (thread placement); the kernel's EAS (ENERGY_MODEL/schedutil) already covers placement, non-essential
 - ✅ Anti-brick slot marking fixed: `elish-mark-boot` now passes slot _b explicitly (a no-arg `qbootctl` falls back to the GPT active bit and could mark Android's slot)
-- ✅ U-Boot patch 0002 (systemd-boot-first): the independent path `\EFI\systemd\systemd-bootaa64.efi` is tried before the fallback file, so Windows bcdboot overwriting `\EFI\BOOT\BOOTAA64.EFI` no longer breaks Linux boot — WOA (Windows on ARM) three-boot **ready on the boot-chain side** (the Windows system itself is still to be introduced; see `docs/引导路径改造方案.md`)
+- ✅ U-Boot patch 0002 (systemd-boot-first): the independent path `\EFI\systemd\systemd-bootaa64.efi` is tried before the fallback file, so Windows bcdboot overwriting `\EFI\BOOT\BOOTAA64.EFI` no longer breaks Linux boot — WOA (Windows on ARM) three-boot **ready on the boot-chain side** (the Windows system itself is still to be introduced; see `docs/设计决策记录.md`)
 - ✅ U-Boot patches 0003–0005 ported from upstream: console rotation (landscape boot menu), volume-key fix (PMIC pull-up + release flag), neutral SMBIOS model
-- ✅ ESP: ships both panel DTB + 4 loader entries (csot/boe × normal/fallback), so flashing the wrong panel can still boot via the menu
+- ✅ ESP: ships both panel DTB + 4 loader entries (csot/boe × normal/debug), so flashing the wrong panel can still boot via the menu
 - ✅ libgtop arm64 model-name fix active (About page Processor field falls back to lscpu)
 - ✅ initramfs cleanup: dracut output's leftover `/boot` initramfs (~88 MiB) removed from the image
 - ✅ ESP contract check: default entry present + every entry carries `root=PARTLABEL=linux` + `rootfstype=ext4` + matching panel DTB
@@ -196,6 +199,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash build-rootfs.sh
 - ✅ Four follow-ups landed (shipped in v20261216, synced from Arch upstream 2026-12-15): HDR tone-map fix (patch 0006, B-197/B-200/B-201 — PCC/GC now actually programmed to hardware, runtime knob `msm.hdr_curve`), camera orientation fix (new patches 0008/0009: rear rotation=0 / front 180, HFLIP/VFLIP hidden), GPU thermal throttling enabled (`CONFIG_DEVFREQ_THERMAL=y`, 85 °C passive trips can now downclock), mesa-turnip opt-in (`--with-turnip`, not in default image)
 - ✅ On-device verified (2026-12-15~16): GNOME desktop, touch / Wi-Fi / Bluetooth / camera / charging / suspend+resume / audio / ambient-light sensor / HDR all working — auto-rotation (accelerometer) still to confirm
 - ✅ dnf default repos pinned to USTC mirror (effective with v20261216; Fedora 45 uses dnf5; repo files live in `/usr/share/dnf5/repos.d/`, metalink auto-picks a throttled mirror like qlu → HTTP 429 stalls GNOME Software) — effective in the rebuilt rootfs
+- ✅ P0–P3 upstream fix ports landed and rebuild-verified (2026-12-18, no device flashing): 0012 fastrpc CMA (B-205/B-208, P0), 0010/0011 camera (B-202/B-203, P1), Debug Mode trio + 6→4 loader-entry debug entry (P2), `elish-libcamera-tuning` SoftISP tuning rpm (P3) — see `docs/改造补丁清单.md`
 
 ---
 

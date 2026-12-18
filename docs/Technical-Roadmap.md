@@ -95,7 +95,7 @@ Reuses the elish-7.3.8 kernel source (mainline v7.3.8 + SM8250 delta) + 9 patche
 
 ### Stage 3: initramfs (dracut)
 
-The new chain's initramfs uses dracut (Fedora-native), embedded in build-rootfs.sh, solving two problems:
+The new chain's initramfs uses dracut (Fedora-native), embedded in scripts/build-rootfs.sh, solving two problems:
 
 1. **Early GPU firmware**: a650_gmu.bin / a650_sqe.fw / a650_zap.mbn are packed into the initramfs via install_items.
 2. **Module load ordering**: touch `nt36523_ts` and remoteproc `qcom_q6v5_pas` must not probe before
@@ -115,7 +115,7 @@ early_microcode="no"
 - compress="gzip" aligns with the kernel's CONFIG_RD_GZIP=y.
 - early_microcode="no": inside chroot, /proc/cpuinfo reports the host x86 CPU, so dracut would
   wrongly generate AuthenticAMD.bin; disabling it yields a pure gzip initramfs with a cleaner structure.
-- Missing-file guard: after exporting, build-rootfs.sh unpacks the initramfs and checks, against a
+- Missing-file guard: after exporting, scripts/build-rootfs.sh unpacks the initramfs and checks, against a
   cpio filename list, that the panel module + 3 GPU firmware files exist and that
   nt36523_ts/qcom_q6v5_pas do not.
 
@@ -123,7 +123,7 @@ Output: output/initramfs/initramfs-7.3.8.img (87 MB gzip).
 
 ### Stage 4: ESP image
 
-- Script: build-esp.sh, 384 MiB, 4096-byte-sector FAT32 (UFS logical block requirement)
+- Script: scripts/build-esp.sh, 384 MiB, 4096-byte-sector FAT32 (UFS logical block requirement)
 - Embedded cmdline: quiet rootwait root=PARTLABEL=linux rootfstype=ext4 console=tty0
   loglevel=4 systemd.gpt_auto=no cma=256M
 - Output: esp-csot.img and esp-boe.img per panel (--panel csot|boe|both),
@@ -133,7 +133,7 @@ Output: output/initramfs/initramfs-7.3.8.img (87 MB gzip).
 
 ### Stage 5: rootfs
 
-- Script: build-rootfs.sh, Fedora raw → ext4 rootfs.img (PARTLABEL=linux)
+- Script: scripts/build-rootfs.sh, Fedora raw → ext4 rootfs.img (PARTLABEL=linux)
 - Customization: ext4 rootfs, LibreOffice removed, qbootctl compiled & installed,
   Fedora stock kernel removed, fstab keeps only PARTLABEL=linux /, Asia/Shanghai timezone,
   zh_CN.UTF-8 locale, hostname elish, GDM enabled, device services enabled, modules.dep completed
@@ -153,7 +153,7 @@ Additional packages Fedora needs beyond upstream:
 
 ### Stage 6: Firmware tree
 
-Inject lujianhua/xiaomi-elish-firmware into rootfs (build-rootfs.sh section 4c, downloaded and sha256-verified):
+Inject lujianhua/xiaomi-elish-firmware into rootfs (scripts/build-rootfs.sh section 4c, downloaded and sha256-verified):
 
 | Firmware | Destination | Solves |
 |----------|-------------|--------|
@@ -179,7 +179,7 @@ Port upstream configs/rootfs's elish-* scripts and services to Fedora (static as
 | Desktop details | dconf + gschema override |
 
 Local packages Fedora must compile itself: libssc, hexagonrpcd, iio-sensor-proxy (with the claim-race
-patch), and qbootctl — all compiled and installed under qemu arm64 emulation in build-rootfs.sh's GUEST section.
+patch), and qbootctl — all compiled and installed under qemu arm64 emulation in scripts/build-rootfs.sh's GUEST section.
 
 ---
 
@@ -188,7 +188,7 @@ patch), and qbootctl — all compiled and installed under qemu arm64 emulation i
 | Item | Value |
 |------|-------|
 | Source | linux-msm/qbootctl @ 39a6e6da (sha256 pinned) |
-| Build | build-rootfs.sh GUEST section (meson+ninja+gcc inside chroot) |
+| Build | scripts/build-rootfs.sh GUEST section (meson+ninja+gcc inside chroot) |
 | Install | /usr/local/bin/qbootctl |
 | Use | manual A/B slot switch: sudo qbootctl -s a (same as -s 0, Android) / -s b (same as -s 1, Linux) |
 

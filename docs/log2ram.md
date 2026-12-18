@@ -3,8 +3,8 @@
   knowledge applies to the Fedora port unchanged. Paths are remapped:
     configs/kernel/patches/ -> vendor/kernel/patches/
     configs/rootfs/        -> vendor/rootfs/
-    scripts/build-*.sh     -> build-rootfs.sh (inlined)
-    packages/local/*       -> vendor/patches/ (patches)
+    scripts/build-*.sh     -> scripts/build-rootfs.sh (inlined)
+    packages/local/*       -> vendor/packages/patches/ (patches)
   B-xxx references the upstream defect ledger (bug.md); "device pass" is the Arch
   on-device result — pending re-verification on the Fedora port's first flash.
 -->

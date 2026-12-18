@@ -3,8 +3,8 @@
   knowledge applies to the Fedora port unchanged. Paths are remapped:
     configs/kernel/patches/ -> vendor/kernel/patches/
     configs/rootfs/        -> vendor/rootfs/
-    scripts/build-*.sh     -> build-rootfs.sh (inlined)
-    packages/local/*       -> vendor/patches/ (patches)
+    scripts/build-*.sh     -> scripts/build-rootfs.sh (inlined)
+    packages/local/*       -> vendor/packages/patches/ (patches)
   B-xxx references the upstream defect ledger (bug.md); "device pass" is the Arch
   on-device result. Fedora port re-verified on real hardware 2026-12-16: speakers
   and microphone both pass.
@@ -42,7 +42,7 @@ raise gain "to be safe".
 
 `0001` is one loop on purpose: two loops in the same branch is what allowed the
 channel map and the sysclk call to drift into `PRIMARY_TDM_RX_0` (B-159, B-168).
-`build-kernel.sh` asserts after patching that the call lives in
+`scripts/build-kernel.sh` asserts after patching that the call lives in
 `TERTIARY_TDM_RX_0` and that exactly one loop exists there.
 
 ## Numbering: control value versus register

@@ -3,8 +3,8 @@
   knowledge applies to the Fedora port unchanged. Paths are remapped:
     configs/kernel/patches/ -> vendor/kernel/patches/
     configs/rootfs/        -> vendor/rootfs/
-    scripts/build-*.sh     -> build-rootfs.sh (inlined)
-    packages/local/*       -> vendor/patches/ (patches)
+    scripts/build-*.sh     -> scripts/build-rootfs.sh (inlined)
+    packages/local/*       -> vendor/packages/patches/ (patches)
   B-xxx references the upstream defect ledger (bug.md); "device pass" is the Arch
   on-device result. Fedora port re-verified on real hardware 2026-12-16: camera
   and ambient-light sensor pass; auto-rotation (accelerometer) still to confirm.
@@ -24,10 +24,10 @@ DSP; there is no kernel iio driver to write.
 
 | Component | Role | Location |
 |---|---|---|
-| hexagonfs | DSP `socinfo`, `sensors/config`, registry data | `build-rootfs.sh (firmware fetch section)` → `/usr/share/qcom/sm8250/Xiaomi/elish` |
-| hexagonrpcd | FastRPC daemon exposing `/dev/fastrpc-sdsp` | `build-rootfs.sh (hexagonrpcd compile section)`, injected through the device overlay |
-| libssc | user-space SSC library (locally patched) | `vendor/patches/libssc-error-propagation.patch` |
-| iio-sensor-proxy | D-Bus SensorProxy (locally patched) | `vendor/patches/0001-claim-race.patch` |
+| hexagonfs | DSP `socinfo`, `sensors/config`, registry data | `scripts/build-rootfs.sh (firmware fetch section)` → `/usr/share/qcom/sm8250/Xiaomi/elish` |
+| hexagonrpcd | FastRPC daemon exposing `/dev/fastrpc-sdsp` | `scripts/build-rootfs.sh (hexagonrpcd compile section)`, injected through the device overlay |
+| libssc | user-space SSC library (locally patched) | `vendor/packages/patches/libssc-error-propagation.patch` |
+| iio-sensor-proxy | D-Bus SensorProxy (locally patched) | `vendor/packages/patches/iio-sensor-proxy-claim-race.patch` |
 | elish-autorotate | reads libssc samples, decides orientation, calls `elish-rotate` | `vendor/rootfs/usr/local/bin/elish-autorotate`, user unit |
 
 Key conventions:

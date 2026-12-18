@@ -17,15 +17,15 @@ WorkBuddy 等 Electron 应用的 GPU 花屏、Vulkan 游戏兼容性），而不
 - 归档：
   `https://gitlab.freedesktop.org/mesa/mesa/-/archive/42859b98440e52b55bc8e48e1d68b70a21e33fd0/mesa-42859b98440e52b55bc8e48e1d68b70a21e33fd0.tar.gz`
 - sha256：`cfa6de098966acbd84bf877e1df6b7fdba5ff62e724e694dc6d8a0af9856035e`
-  （`build-rootfs.sh` 内锁定；与原项目 `packages/local/mesa-turnip-git` 同一 pin）
+  （`scripts/build-rootfs.sh` 内锁定；与原项目 `packages/local/mesa-turnip-git` 同一 pin）
 
-升级到更新快照：改 `build-rootfs.sh` 里的 `MESA_COMMIT` 与 sha256，
+升级到更新快照：改 `scripts/build-rootfs.sh` 里的 `MESA_COMMIT` 与 sha256，
 重新运行 `--with-turnip` 构建。
 
 ## 2. 构建（随 rootfs 一起）
 
 ```sh
-sudo bash build-rootfs.sh --with-turnip
+sudo bash scripts/build-rootfs.sh --with-turnip
 ```
 
 脚本在 chroot 内用 meson 编译（`-Dvulkan-drivers=freedreno`，GL/EGL/GBM 全关，
