@@ -1,15 +1,26 @@
 Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstation (ext4 + GNOME)**, keeping Android dual-boot.
 
 > ✅ Verified on-device (2026-12-15~16): GNOME desktop, touch / Wi-Fi / Bluetooth / camera / charging / suspend-resume / audio / ambient-light sensor / HDR all working. Auto-rotation (accelerometer) still to confirm.
+>
+> ⚠️ **v20261218**: rebuilt and checksum-verified **without on-device testing** — the P0–P3 fixes below (camera flash / fastrpc CMA / Debug Mode) still need real-hardware confirmation. See `docs/改造补丁清单.md` (appendix: on-device verification to-do).
 
 ## Highlights
 
 - Boot chain: `ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4)`
-- Kernel: Linux 7.3.8 (elish-7.3.8 source + 9 device patches + ext4 built-in + bluetooth + EFI stub, btrfs kept built-in, f2fs removed)
+- Kernel: Linux 7.3.8 (elish-7.3.8 source + 12 device patches + ext4 built-in + bluetooth + EFI stub, btrfs kept built-in, f2fs removed)
 - Root filesystem: ext4 (migrated from btrfs, first-boot auto-grow)
 - Dual-boot: slot A = Android fallback, slot B = Linux; auto rollback on boot failure
 
-## What's new in 20261216 (current, Linux 7.3.8)
+## What's new in 20261218 (Linux 7.3.8, P0–P3 upstream fixes — current)
+
+- **P0 — fastrpc CMA fix** (patch 0012, B-208 hard lockup / B-205 hot-reboot hang): fastrpc allocates reusable pages from CMA before SCM assign, returns them via reboot notifier.
+- **P1 — camera** (patches 0010/0011, B-202/B-203): rear camera bound to PM8150L flash LED (`flash-leds`); sensor drivers implement `get_selection` (true pixel array / crop bounds). New fragment `91-camera-support.config` (`V4L2_FLASH_LED_CLASS=y`, `VIDEO_DW9714=m`).
+- **P2 — Debug Mode + observability**: `elish-debug.service` trio (cmdline `elish.debug=1` gated), fragment `92-debug-observability.config` (`SOFTLOCKUP/HARDLOCKUP_DETECTOR`, `DETECT_HUNG_TASK`, `ARM64_PSEUDO_NMI`); ESP now ships **4 loader entries** (csot/boe × normal/debug) with debug cmdline aligned upstream. Fallback initramfs entries not shipped (upstream's are same-image copies).
+- **P3 — `elish-libcamera-tuning` rpm** (B-202 front-camera tint): SoftISP tuning YAML for ov13b10/ov8856, installed via local noarch rpm with `%config(noreplace)`.
+- **Kernel patches 9 → 12**, fragments 7. Full three-artifact rebuild (kernel / rootfs / esp) + contract verification passed on 2026-12-18; **no on-device test yet**.
+- **Incremental update** (`xiaomi-elish-fedora45-20261216-to-20261218-update.tar.gz`, 112.6 MiB): kernel files + modules + dnf repos only — **does not replace rootfs**, so P2 service trio and P3 rpm are **not** delivered incrementally; reflash the full 7z image for those.
+
+## What's new in 20261216 (Linux 7.3.8)
 
 - **Kernel synced to Linux 7.3.8** (elish-7.3.8 source + 9 device patches; 20261215
   shipped Linux 7.2.0 + 7 patches). Patch 0006 replaced with the fixed HDR tone-map
@@ -55,12 +66,25 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
   - initramfs cleanup: leftover `/boot` initramfs (~88 MiB) removed from the image.
 
 > Version scheme: one release per build date. **v20261215 is the first public release**
-> (Linux 7.2.0 era); v20261216 = Linux 7.3.8 era. Devices still on 20261215 can update
-> incrementally (see README §6 Updating).
+> (Linux 7.2.0 era); v20261216 = Linux 7.3.8 era; v20261218 = 7.3.8 + P0–P3 fixes.
+> Devices on 20261215/20261216 can update incrementally (see README §6 Updating); note the
+> 20261218 incremental package does not replace rootfs, so the P2 service trio and P3 rpm
+> require a full reflash.
 
 ## Download
 
 Native 7-Zip volume (single volume, under GitHub's 2 GiB single-file limit):
+
+v20261218 (current, Linux 7.3.8 + P0–P3 fixes):
+
+| Asset | Size | sha256 |
+|-------|------|--------|
+| `xiaomi-elish-fedora45-20261218.7z.001` | 1.92 GiB | `fc37ec5534b1dcd862d54d305e262b5d63347e856b0460bca317ca9017990d27` |
+| `xiaomi-elish-fedora45-20261218.7z.sha256` | — | volume checksum manifest |
+| `xiaomi-elish-fedora45-20261216-to-20261218-update.tar.gz` | 112.6 MiB | `458288e3297c1b89964e15eb31d0f91d2d2672614597be09dfa7b62b6f65fed7` |
+| `xiaomi-elish-fedora45-20261216-to-20261218-update.tar.gz.sha256` | — | checksum manifest |
+
+v20261216 (Linux 7.3.8):
 
 | Asset | Size | sha256 |
 |-------|------|--------|
@@ -84,9 +108,9 @@ v20261215 (first public release, Linux 7.2.0):
 > installed packages. See the README inside the package.
 
 ```sh
-sha256sum -c xiaomi-elish-fedora45-20261216.7z.sha256   # 1. verify volume
-7z x xiaomi-elish-fedora45-20261216.7z.001              # 2. extract
-cd xiaomi-elish-fedora45-20261216
+sha256sum -c xiaomi-elish-fedora45-20261218.7z.sha256   # 1. verify volume
+7z x xiaomi-elish-fedora45-20261218.7z.001              # 2. extract
+cd xiaomi-elish-fedora45-20261218
 sha256sum -c SHA256SUMS                                  # 3. verify all files
 ```
 
@@ -110,15 +134,19 @@ Rebuildable on any Linux machine — see `README.md` and the `build-*.sh` script
 
 把小米平板 5 Pro（elish，骁龙 870）刷成 **Fedora 45 Workstation（ext4 + GNOME）**，保留 Android 双启动。已于 2026-12-15~16 真机验证：GNOME 桌面、触摸 / Wi-Fi / 蓝牙 / 相机 / 充电 / 睡眠唤醒 / 音频 / 光线传感器 / HDR 均正常；自动旋转（加速度计）待确认。
 
-**20261216 更新（当前，Linux 7.3.8）**：内核源码同步到 elish-7.3.8（mainline v7.3.8 + SM8250 delta），补丁从 7 个增至 9 个（20261215 为 Linux 7.2.0 + 7 补丁）。四项跟进全部并入：① **HDR tone-map 真正生效**（0006 补丁替换为修复版 B-197/B-200/B-201：20261215 版在 `swap_state()` 后 `crtc_state->state` 为 NULL，PCC/GC 从未写入硬件；现显式传入 commit state，并加入 per-CRTC LUT 缓存与 DSPP 预留；运行时开关 `msm.hdr_curve`）；② **相机方向修复**（新增 0008/0009，B-204：后摄 OV13B10 `rotation=0`、前摄 OV8856 `rotation=180`，原 270 导致 Snapshot 横向竖拍预览；并隐藏 HFLIP/VFLIP 控件避免 libcamera 翻转传感器打断 OV8856 高分辨率出流）；③ **GPU 温控启用**（`CONFIG_DEVFREQ_THERMAL=y`，B-196：GPU 注册为 devfreq cooling device，DTS 85°C passive trip 可真正降频）；④ **mesa-turnip 可选组件**（`scripts/build-rootfs.sh --with-turnip` 编译固定 Mesa main 快照的 Turnip Vulkan ICD，仅替换两个文件、不动 GL/EGL，默认镜像不含，见 `docs/gpu-turnip.md`）。另：dnf 默认源已固定为 USTC 国内镜像（Fedora 45 用 dnf5，repo 文件在 `/usr/share/dnf5/repos.d/`，metalink 自动选中的 qlu 等节点会限流 429、导致软件商店一直转圈），已在重建的 rootfs.img 中实测生效。
+> ⚠️ **v20261218**：已完成重建与校验但**未刷真机验证**——下述 P0–P3 修复（相机闪光灯 / fastrpc CMA / Debug Mode）仍待真机确认，见 `docs/改造补丁清单.md` 附录「真机验证待办」。
+
+**20261218 更新（当前，Linux 7.3.8 + P0–P3 上游修复）**：① **P0 — fastrpc CMA 修复**（0012，B-208 硬锁死 / B-205 热重启挂起：先从 CMA 分配可复用页面再 SCM assign，reboot notifier 归还）；② **P1 — 相机**（0010/0011，B-202/B-203：后摄绑定 PM8150L 闪光灯、传感器实现 `get_selection`；新增 fragment `91-camera-support.config`）；③ **P2 — Debug Mode + 可观测性**（`elish-debug.service` 三件套由 cmdline `elish.debug=1` 条件激活，fragment `92-debug-observability.config`，ESP 4 个引导项 csot/boe × 正常/debug；不做 fallback initramfs——上游为同款副本）；④ **P3 — `elish-libcamera-tuning` rpm**（B-202 前摄偏色，ov13b10/ov8856 SoftISP 调优 YAML，本地 noarch rpm `%config(noreplace)`）。内核补丁 9→12、fragment 7 个，2026-12-18 三件套完整重建 + 契约校验通过，**尚未真机验证**。增量更新包（`xiaomi-elish-fedora45-20261216-to-20261218-update.tar.gz`，112.6 MiB）**只换内核件 + 模块 + dnf 源、不替换 rootfs**，故 P2 服务三件套与 P3 rpm **不通过增量下发**，需刷完整 7z 镜像。
+
+**20261216 更新（Linux 7.3.8）**：内核源码同步到 elish-7.3.8（mainline v7.3.8 + SM8250 delta），补丁从 7 个增至 9 个（20261215 为 Linux 7.2.0 + 7 补丁）。四项跟进全部并入：① **HDR tone-map 真正生效**（0006 补丁替换为修复版 B-197/B-200/B-201：20261215 版在 `swap_state()` 后 `crtc_state->state` 为 NULL，PCC/GC 从未写入硬件；现显式传入 commit state，并加入 per-CRTC LUT 缓存与 DSPP 预留；运行时开关 `msm.hdr_curve`）；② **相机方向修复**（新增 0008/0009，B-204：后摄 OV13B10 `rotation=0`、前摄 OV8856 `rotation=180`，原 270 导致 Snapshot 横向竖拍预览；并隐藏 HFLIP/VFLIP 控件避免 libcamera 翻转传感器打断 OV8856 高分辨率出流）；③ **GPU 温控启用**（`CONFIG_DEVFREQ_THERMAL=y`，B-196：GPU 注册为 devfreq cooling device，DTS 85°C passive trip 可真正降频）；④ **mesa-turnip 可选组件**（`scripts/build-rootfs.sh --with-turnip` 编译固定 Mesa main 快照的 Turnip Vulkan ICD，仅替换两个文件、不动 GL/EGL，默认镜像不含，见 `docs/gpu-turnip.md`）。另：dnf 默认源已固定为 USTC 国内镜像（Fedora 45 用 dnf5，repo 文件在 `/usr/share/dnf5/repos.d/`，metalink 自动选中的 qlu 等节点会限流 429、导致软件商店一直转圈），已在重建的 rootfs.img 中实测生效。
 
 **20261215 更新（首个公开发布版本，Linux 7.2.0）**：根文件系统由 btrfs 迁移为 ext4。btrfs 小写入 + fsync 的写放大在闪存上可达 20–32×，而 ext4 小写入约 4×、大写入约 1×，可明显降低 NAND 磨损、延长闪存寿命，且 `fstrim`/discard 支持完善。ext4 保留块由 5% 降为 1%（`mkfs.ext4 -m 1`），esp 引导参数改为 `rootfstype=ext4`。移除遗留的 f2fs 模块，btrfs 仍内置（=y）仅作回退保险。首次启动由 `x-systemd.growfs` 在线 `resize2fs` 自动扩容。本版**完整重编一次**：内核、rootfs、esp、u-boot 全部重编，此前待生效的修复全部并入——U-Boot 补丁 0002（systemd-boot 优先：独立路径 `\EFI\systemd\systemd-bootaa64.efi` 优先 + 规范路径回退，WOA 三启动引导链侧就绪、Windows 系统本体待引入，见 `docs/设计决策记录.md`）与 0003–0005（横屏引导菜单、音量键修复、SMBIOS 型号中性化）、防砖 slot 显式标记 `_b`、Landlock LSM（`CONFIG_SECURITY_LANDLOCK=y`）、libgtop arm64 型号回退 lscpu、ESP 双面板容错 + 契约校验、mpv HDR 系统级配置、initramfs 残留清理。
 
-> 版本号规则：一个构建日期一个版本。**v20261215 为首个公开发布版本**（Linux 7.2.0 时代）；v20261216 = Linux 7.3.8 时代。
-> 仍在 20261215 的设备可增量更新（见 README §六），无需全量重刷。
+> 版本号规则：一个构建日期一个版本。**v20261215 为首个公开发布版本**（Linux 7.2.0 时代）；v20261216 = Linux 7.3.8 时代；v20261218 = 7.3.8 + P0–P3 修复。
+> 仍在 20261215/20261216 的设备可增量更新（见 README §六），但 20261218 增量包不替换 rootfs，P2 服务三件套与 P3 rpm 需刷完整镜像。
 
 - 启动链：`ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4)`
-- 内核：Linux 7.3.8（elish-7.3.8 源码 + 9 设备补丁 + ext4 内置 + 蓝牙 + EFI stub，btrfs 保留内置，f2fs 已移除）
+- 内核：Linux 7.3.8（elish-7.3.8 源码 + 12 设备补丁 + ext4 内置 + 蓝牙 + EFI stub，btrfs 保留内置，f2fs 已移除）
 - 双启动：slot A = Android 兜底，slot B = Linux，启动失败自动回退
 
 压缩包为 7-Zip 单卷（1.94 GiB），解压 `.001` 即可。首个公开发布版本 v20261215（Linux 7.2.0）的镜像包 `xiaomi-elish-fedora45-20261215.7z.001`（1.88 GiB，sha256 `ee0d9a44…c97e6`）在对应 Release 页归档。另有**增量更新包** `xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz`（112.6 MiB，独立资产、不在 7z 镜像包内）：给 v20261215（7.2.0）设备增量升到 7.3.8——推送到设备后 root 运行 `update.sh`，自动装模块 + 挂载 esp 换内核件（先备份）+ USTC 换源，**不重刷 rootfs、/home 与已装软件保留**。安装三步：分区（Recovery 里用 `tools/parted` 从 userdata 切出 esp + linux）→ 刷机（Windows 双击 `scripts/flash.bat`）→ 启动（`fastboot set_active b` 进 Linux）。完整教程见 `docs/安装指南.md`。许可证：**GPL-2.0**。
