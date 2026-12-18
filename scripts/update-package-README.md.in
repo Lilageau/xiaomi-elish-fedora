@@ -3,6 +3,9 @@
 把 **@@FROM@@（内核 @@KFROM@@）** 的设备增量更新到 **@@TO@@（内核 @@KTO@@）**，
 不需要全量重刷 rootfs，**个人文件与已装软件全部保留**。
 
+> 本次为**同内核补丁级更新**（@@KFROM@@ → @@KTO@@，版本相同、补丁升级）。
+> 设备端以 `/etc/elish-version` 标记判断是否已更新，不再仅凭内核版本号。
+
 ## 包内容
 
 | 文件 | 作用 |
@@ -11,10 +14,12 @@
 | `boot/` | 新内核件：`vmlinuz` + `initramfs.img` + 双面板 DTB（写入 esp 分区） |
 | `modules.tar.zst` | 内核模块 @@KTO@@（解压到 `/lib/modules/`） |
 | `rootfs-delta/dnf5-repos/` | dnf 源 USTC 配置（已换过源则自动跳过） |
+| `rootfs-delta/files/` + `MANIFEST`/`SYMLINKS` | P2 Debug Mode 服务三件套 + P3 相机调优 YAML（覆盖前自动备份） |
+| `esp-delta/loader/entries/` | 4 个引导项（csot/boe × 常规/debug，覆盖前自动备份） |
 | `SHA256SUMS` | 包内文件校验（脚本自动执行） |
 
-更新只动三处：内核模块、esp 分区内的 4 个内核件、dnf 源配置。
-旧 @@KFROM@@ 模块保留、内核件自动备份，可回滚。
+更新内容：内核模块、esp 内核件、dnf 源、Debug Mode 服务、相机调优 YAML、引导项。
+旧模块保留、所有被覆盖文件自动备份，可回滚。
 
 ## 前置条件
 
@@ -37,7 +42,8 @@ adb shell su -c 'cd /data/local/tmp && \
 adb shell su -c reboot
 ```
 
-重启后 `uname -r` 应显示 **@@KTO@@**。Wi-Fi / 蓝牙 / 相机等驱动随新模块自动生效。
+重启后 `/etc/elish-version` 应为 **@@TO@@**（本次内核版本不变，`uname -r` 仍为 @@KTO@@）。
+新驱动、Debug Mode 服务与相机调优随更新自动生效。
 
 ## 备选：PC 端刷 esp + 本包只装模块
 
@@ -53,8 +59,11 @@ adb shell su -c reboot
 | 内容 | 回滚方法 |
 |------|----------|
 | 内核件 | 备份在 `/var/lib/elish-update/backup-*/boot/`，挂载 esp 覆盖回去；或 fastboot 重刷 esp |
+| 引导项 | 备份在同目录 `loader-entries/`，挂载 esp 覆盖回去；或 fastboot 重刷 esp |
 | 内核模块 | 无需回滚——@@KFROM@@ 模块仍保留在 `/lib/modules/@@KFROM@@` |
+| rootfs 增量文件 | 备份在 `backup-*/rootfs-delta/`，按需覆盖回去 |
 | dnf 源 | 备份的 `*.repo.orig` 覆盖回去 |
+| 版本标记 | 删除 `/etc/elish-version` 可允许再次执行 |
 
 最彻底的回滚：用 @@FROM@@ 发布包全量重刷（`flash.bat`）。
 

@@ -10,7 +10,14 @@
 #     modules.tar.zst      ← output/kernel/modules.tar.zst（scripts/build-kernel.sh）
 #     rootfs-delta/dnf5-repos/*.repo ← .build/rootfs/tree/usr/share/dnf5/repos.d/
 #                                      （scripts/build-rootfs.sh 的 USTC 换源产物）
+#     rootfs-delta/files/* + MANIFEST/SYMLINKS ← vendor/rootfs/ 与 vendor/rpm/
+#                                      （v20261218 P2 Debug 三件套 + P3 调优 YAML）
+#     esp-delta/loader/entries/*.conf ← output/esp/ 镜像内的 4 个引导项
+#                                      （常规+debug × 双面板）
 #     UPDATE-META / README.md / SHA256SUMS ← 本脚本按版本参数生成
+#
+#   --esp-img 可选：传入 output/esp/esp-csot.img，用于提取 4 个 loader entry。
+#                   不传则跳过引导项增量（仅含内核件时仍可用）。
 #
 #   前置：已按序跑完 scripts/build-kernel.sh 与 scripts/build-rootfs.sh（见 README §三）。
 #
@@ -27,7 +34,7 @@ set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
-FROM="" TO="" KFROM="" KTO="" OUT=""
+FROM="" TO="" KFROM="" KTO="" OUT="" ESP_IMG=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --from)        FROM="$2"; shift 2 ;;
@@ -35,6 +42,7 @@ while [ $# -gt 0 ]; do
         --kernel-from) KFROM="$2"; shift 2 ;;
         --kernel-to)   KTO="$2"; shift 2 ;;
         --out)         OUT="$2"; shift 2 ;;
+        --esp-img)     ESP_IMG="$2"; shift 2 ;;
         *) printf 'error: unknown arg: %s\n' "$1" >&2; exit 1 ;;
     esac
 done
@@ -75,6 +83,43 @@ install -m644 "$KERNEL_OUT/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb"  "$STAGE/boot/
 install -m644 "$KERNEL_OUT/modules.tar.zst"      "$STAGE/modules.tar.zst"
 install -m644 "$REPOS_TREE/fedora.repo"          "$STAGE/rootfs-delta/dnf5-repos/"
 install -m644 "$REPOS_TREE/fedora-updates.repo"  "$STAGE/rootfs-delta/dnf5-repos/"
+
+# ---- rootfs 增量：P2 Debug 三件套 + P3 调优 YAML ----
+# MANIFEST 每行 "<相对根路径>\t<mode>"；SYMLINKS 每行 "<链接路径>\t<目标>"。
+# 仅当 vendor 源文件存在时纳入（向前兼容旧版本构建）。
+RFILES="$STAGE/rootfs-delta/files"
+: > "$STAGE/rootfs-delta/MANIFEST"
+: > "$STAGE/rootfs-delta/SYMLINKS"
+add_rfile() { # $1=源 $2=相对根路径 $3=mode
+    [ -f "$1" ] || { log "WARN 缺增量源 $1，跳过 $2"; return; }
+    install -D -m"$3" "$1" "$RFILES/$2"
+    printf '%s\t%s\n' "$2" "$3" >> "$STAGE/rootfs-delta/MANIFEST"
+    log "  rootfs 增量: $2"
+}
+VROOT="$REPO/vendor/rootfs"
+add_rfile "$VROOT/etc/systemd/system/elish-debug.service" etc/systemd/system/elish-debug.service 644
+add_rfile "$VROOT/etc/elish-debug.conf"                  etc/elish-debug.conf 644
+add_rfile "$VROOT/usr/local/bin/elish-debug-mode"        usr/local/bin/elish-debug-mode 755
+add_rfile "$VROOT/etc/NetworkManager/conf.d/20-usb0-unmanaged.conf" etc/NetworkManager/conf.d/20-usb0-unmanaged.conf 644
+add_rfile "$REPO/vendor/rpm/elish-libcamera-tuning/ov13b10.yaml" usr/share/libcamera/ipa/simple/ov13b10.yaml 644
+add_rfile "$REPO/vendor/rpm/elish-libcamera-tuning/ov8856.yaml"  usr/share/libcamera/ipa/simple/ov8856.yaml 644
+# P2 debug 服务由 wants 软链启用
+printf '%s\t%s\n' etc/systemd/system/multi-user.target.wants/elish-debug.service /usr/lib/systemd/system/elish-debug.service >> "$STAGE/rootfs-delta/SYMLINKS"
+# 若没有任何普通文件则删掉空 MANIFEST，避免 update.sh 进入空部署分支
+[ -s "$STAGE/rootfs-delta/MANIFEST" ] || rm -f "$STAGE/rootfs-delta/MANIFEST"
+[ -s "$STAGE/rootfs-delta/SYMLINKS" ] || rm -f "$STAGE/rootfs-delta/SYMLINKS"
+
+# ---- esp 引导项增量：从 esp 镜像提取 4 个 loader entry ----
+if [ -n "$ESP_IMG" ]; then
+    [ -f "$ESP_IMG" ] || die "缺 esp 镜像 $ESP_IMG"
+    command -v mcopy >/dev/null || die "缺 mcopy（mtools），无法提取引导项；或去掉 --esp-img"
+    mkdir -p "$STAGE/esp-delta/loader/entries"
+    mcopy -i "$ESP_IMG" '::loader/entries/*' "$STAGE/esp-delta/loader/entries/" \
+        || die "从 $ESP_IMG 提取 loader entries 失败"
+    log "  esp 引导项增量: $(find "$STAGE/esp-delta/loader/entries" -name '*.conf' | wc -l) 个 entry"
+else
+    log "  未指定 --esp-img，跳过引导项增量"
+fi
 
 # ---- UPDATE-META ----
 cat > "$STAGE/UPDATE-META" <<EOF

@@ -2,21 +2,24 @@
 # =============================================================================
 # update.sh — xiaomi-elish Fedora 45 增量更新（设备端一键执行）
 #
-# 把 v20261215（内核 7.2.0）的设备增量更新到 v20261216（内核 7.3.8）。
-# 只动三样东西，不碰 rootfs 分区其余内容、不碰 /home：
-#   1. 内核模块  → /lib/modules/7.3.8（旧 7.2.0 模块保留，可回滚）
+# 把 v20261216 的设备增量更新到 v20261218（内核同为 7.3.8，补丁 9→12）。
+# 除内核三件套外，同步部署 v20261218 的 rootfs/ESP 增量，不碰 /home：
+#   1. 内核模块  → /lib/modules/7.3.8（原位替换，先备份）
 #   2. 内核件    → esp 分区 /vmlinuz /initramfs.img /dtbs（挂载后原位替换，先备份）
 #   3. dnf 源    → /usr/share/dnf5/repos.d/ 固化 USTC（幂等，已改过则跳过）
+#   4. rootfs 增量（可选，包内含时）：Debug Mode 服务三件套 + libcamera 调优 YAML
+#   5. esp 引导项（可选，包内含时）：4 个 loader entry（常规+debug × 双面板）
+#   6. 版本标记  → /etc/elish-version（写入 UPDATE_TO，用于防重复执行）
 #
 # 用法（设备上，root）：
-#   adb push xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz /data/local/tmp/
+#   adb push xiaomi-elish-fedora45-20261216-to-20261218-update.tar.gz /data/local/tmp/
 #   adb shell su -c 'cd /data/local/tmp && tar xf *update.tar.gz && \
-#        ./xiaomi-elish-fedora45-20261215-to-20261216-update/update.sh'
+#        ./xiaomi-elish-fedora45-20261216-to-20261218-update/update.sh'
 #
 # 可选参数：
-#   --force           跳过“当前已是 7.3.8”的版本检查（重复执行/修复用）
+#   --force           跳过版本检查（重复执行/修复用）
 #   --skip-checksum   跳过包内 SHA256SUMS 自校验
-#   --no-kernel       只装模块+换源，不动 esp（配合 PC 端 fastboot 刷 esp 时用）
+#   --no-kernel       只装模块/增量文件+换源，不动 esp（配合 PC 端 fastboot 刷 esp 时用）
 # =============================================================================
 set -uo pipefail
 
@@ -54,12 +57,24 @@ case "${MODEL,,}" in
 esac
 
 KREL="$(uname -r)"
+VERSION_FILE="/etc/elish-version"
+APPLIED="$(cat "$VERSION_FILE" 2>/dev/null || true)"
 if [ "$FORCE" = 0 ]; then
-    case "$KREL" in
-        *"$KERNEL_TO"*) die "当前内核已是 $KREL（$KERNEL_TO），无需更新。要强制重装加 --force" ;;
-        *"$KERNEL_FROM"*) log "当前内核 $KREL，符合更新条件" ;;
-        *) warn "当前内核 $KREL 既非 $KERNEL_FROM 也非 $KERNEL_TO，继续（确属本设备可加 --force 消除此警告）" ;;
-    esac
+    # 主判据：版本标记文件（本次增量会写入 UPDATE_TO）
+    if [ "$APPLIED" = "$UPDATE_TO" ]; then
+        die "本机已标记为 $UPDATE_TO（$VERSION_FILE），无需重复更新。要强制重装加 --force"
+    fi
+    # 辅判据：内核版本。仅当 FROM≠TO 时用它判断——同内核增量（FROM==TO，如
+    # 7.3.8→7.3.8 的补丁级更新）不能靠内核版本判断，否则会误报"已是最新"。
+    if [ "$KERNEL_FROM" != "$KERNEL_TO" ]; then
+        case "$KREL" in
+            *"$KERNEL_TO"*) die "当前内核已是 $KREL（$KERNEL_TO），无需更新。要强制重装加 --force" ;;
+            *"$KERNEL_FROM"*) log "当前内核 $KREL，符合更新条件" ;;
+            *) warn "当前内核 $KREL 既非 $KERNEL_FROM 也非 $KERNEL_TO，继续（确属本设备可加 --force 消除此警告）" ;;
+        esac
+    else
+        log "同内核增量（$KERNEL_FROM → $KERNEL_TO，补丁级）：跳过内核版本判据，以 $VERSION_FILE 为准（当前: ${APPLIED:-无标记}）"
+    fi
 fi
 
 # 包完整性自校验（防止传输损坏）
@@ -142,6 +157,19 @@ else
     replace_file "$PKG_DIR/boot/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb" "/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb"
     replace_file "$PKG_DIR/boot/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb"  "/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb"
 
+    # 引导项增量（可选）：包内含 esp-delta/loader/entries/ 时，逐项覆盖/新增。
+    # 覆盖前备份旧 entry，新增的 debug entry 由包提供，default 仍指向原 entry。
+    if [ -d "$PKG_DIR/esp-delta/loader/entries" ]; then
+        mkdir -p "$BACKUP/loader-entries" "$MNT/loader/entries"
+        for e in "$PKG_DIR"/esp-delta/loader/entries/*.conf; do
+            [ -f "$e" ] || continue
+            base="$(basename "$e")"
+            [ -f "$MNT/loader/entries/$base" ] && cp -f "$MNT/loader/entries/$base" "$BACKUP/loader-entries/$base" 2>/dev/null
+            install -m644 "$e" "$MNT/loader/entries/$base" || die "写入引导项 $base 失败"
+            log "  引导项 $base ← 已部署"
+        done
+    fi
+
     sync
     if [ "$MOUNTED_BY_US" = 1 ]; then
         umount "$MNT" && log "esp 分区已卸载"
@@ -174,17 +202,56 @@ else
     warn "未找到 repos 目录或包内 rootfs-delta，跳过换源"
 fi
 
+# --- 4. rootfs 增量的普通文件（可选，包内含 MANIFEST 时）--------------------
+# MANIFEST 每行 "<相对根路径>\t<mode>"，逐项从 rootfs-delta/files/ 取件安装，
+# 覆盖前备份到 $BACKUP/rootfs-delta/（保留目录结构）。符号链接单列在
+# rootfs-delta/SYMLINKS（每行 "<链接路径>\t<目标>"）。
+if [ -f "$PKG_DIR/rootfs-delta/MANIFEST" ]; then
+    log "[4/4] 部署 rootfs 增量文件 ..."
+    while IFS=$'\t' read -r rel mode; do
+        [ -z "$rel" ] && continue
+        case "$rel" in \#*) continue ;; esac
+        src="$PKG_DIR/rootfs-delta/files/$rel"
+        dst="/$rel"
+        [ -f "$src" ] || { warn "  包内缺 $rel，跳过"; continue; }
+        [ -n "$mode" ] || mode=644
+        [ -e "$dst" ] && { mkdir -p "$BACKUP/rootfs-delta/$(dirname "$rel")"; cp -a "$dst" "$BACKUP/rootfs-delta/$rel" 2>/dev/null; }
+        mkdir -p "$(dirname "$dst")"
+        install -m"$mode" "$src" "$dst" || die "安装 $rel 失败"
+        log "  $rel ← 已部署 (mode $mode)"
+    done < "$PKG_DIR/rootfs-delta/MANIFEST"
+    if [ -f "$PKG_DIR/rootfs-delta/SYMLINKS" ]; then
+        while IFS=$'\t' read -r link target; do
+            [ -z "$link" ] && continue
+            case "$link" in \#*) continue ;; esac
+            mkdir -p "$(dirname "/$link")"
+            ln -sfn "$target" "/$link" || die "创建软链 $link 失败"
+            log "  $link → $target"
+        done < "$PKG_DIR/rootfs-delta/SYMLINKS"
+    fi
+else
+    log "[4/4] 包内无 rootfs-delta/MANIFEST，跳过普通文件部署"
+fi
+
+# --- 版本标记（仅在完整执行后写入，防重复执行）-----------------------------
+if [ "$FORCE" = 1 ] || [ "$APPLIED" != "$UPDATE_TO" ]; then
+    printf '%s\n' "$UPDATE_TO" > "$VERSION_FILE" || warn "无法写 $VERSION_FILE（本次仍已完成，但下次可能重复执行）"
+    log "版本标记: $VERSION_FILE = $UPDATE_TO"
+fi
+
 # --- 完成 -------------------------------------------------------------------
 echo
 log "========== 更新完成 =========="
 log "内核模块 : $KERNEL_TO 已安装（旧 $KERNEL_FROM 保留）"
 log "内核件   : $([ "$NO_KERNEL" = 1 ] && echo '未更新（--no-kernel）' || echo '已替换为 7.3.8')"
 log "dnf 源   : USTC"
+log "版本标记 : $UPDATE_TO（$VERSION_FILE）"
 log "备份位置 : $BACKUP"
 echo
 log "现在重启生效: reboot"
 echo
 log "回滚方法（如需）:"
-log "  1. 挂载 esp 后用 $BACKUP/boot/ 里的文件覆盖回去，重启"
-log "  2. 或 PC 端 fastboot 重刷 esp-<面板>.img（主发布包内）"
-log "  3. 模块回滚不需要——7.2.0 模块仍在 /lib/modules/7.2.0"
+log "  1. 挂载 esp 后用 $BACKUP/boot/ 与 $BACKUP/loader-entries/ 覆盖回去，重启"
+log "  2. rootfs 增量文件原备份在 $BACKUP/rootfs-delta/，按需覆盖回去"
+log "  3. 或 PC 端 fastboot 重刷 esp-<面板>.img（主发布包内）"
+log "  4. 模块回滚不需要——旧模块仍在 /lib/modules/"
