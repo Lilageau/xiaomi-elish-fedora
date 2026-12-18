@@ -13,13 +13,13 @@
 #     5. fstab 挂载 PARTLABEL=linux + x-systemd.growfs 首启扩容
 #     6. 时区上海 / locale zh_CN.UTF-8 / hostname elish / 不预置用户
 #
-#   用法: bash build-rootfs.sh [--skip-download] [--with-turnip] [--out DIR]
+#   用法: bash scripts/build-rootfs.sh [--skip-download] [--with-turnip] [--out DIR]
 #     --with-turnip  opt-in：额外编译 Mesa main 快照的 freedreno Vulkan ICD
 #                    （mesa-turnip），覆盖 mesa-vulkan-drivers 同名文件；默认不装。
 # =============================================================================
 set -euo pipefail
 
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BUILD_ROOT="$REPO/.build"
 DL_DIR="$BUILD_ROOT/dl"
 TREE="$BUILD_ROOT/rootfs/tree"
@@ -31,7 +31,7 @@ FEDORA_RAW="$DL_DIR/${FEDORA_XZ_NAME%.xz}"           # 解压后的 raw
 ROOTFS_IMG_NAME="rootfs.img"
 ROOTFS_LABEL="linux"
 
-# 自定义内核模块来自本项目 build-kernel.sh；设备固件归档 + elish-* 服务已
+# 自定义内核模块来自本项目 scripts/build-kernel.sh；设备固件归档 + elish-* 服务已
 # vendor 进本项目（vendor/），不依赖原项目。SRC_REPO 仅作为可选缓存加速：
 # 复用原项目已下载的固件归档（elish-firmware-51e9ac8.tar.gz）。
 SRC_REPO="${SRC_REPO:-}"
@@ -150,7 +150,7 @@ umount "$WORK/mnt"
 # 4. 注入防砖服务（qbootctl 二进制在 chroot 内编译安装，见 GUEST 段）
 # ---------------------------------------------------------------------------
 log "安装防砖服务 elish-mark-boot.service（开机跑 elish-mark-boot 脚本显式标记 slot _b，可 disable/mask）"
-install -D -m644 "$REPO/configs/rootfs/etc/systemd/system/elish-mark-boot.service" \
+install -D -m644 "$REPO/vendor/rootfs/etc/systemd/system/elish-mark-boot.service" \
     "$TREE/etc/systemd/system/elish-mark-boot.service"
 
 # ---------------------------------------------------------------------------
@@ -159,7 +159,7 @@ install -D -m644 "$REPO/configs/rootfs/etc/systemd/system/elish-mark-boot.servic
 #     WiFi/蓝牙/触控（均为 =m 模块）全部失效。
 # ---------------------------------------------------------------------------
 log "注入内核模块 modules.tar.zst -> lib/modules/"
-[ -f "$MODULES_TAR" ] || die "missing modules.tar.zst（先运行 build-kernel.sh）"
+[ -f "$MODULES_TAR" ] || die "missing modules.tar.zst（先运行 scripts/build-kernel.sh）"
 # 注意：这里管道下游 head -1 会提前退出，令 tar 收到 SIGPIPE；在 set -o pipefail
 # 下整条管道的退出码非零，若不加 `|| true` 会触发 set -e 静默退出（无任何报错）。
 KREL=$(tar -tf "$MODULES_TAR" | sed -n 's|^lib/modules/\([^/]*\)/.*|\1|p' | head -1 || true)
@@ -253,7 +253,7 @@ log "固件树注入完成并校验通过"
 rm -rf "$FW_TMP"
 
 # ---------------------------------------------------------------------------
-# 4d. 注入 elish-* 设备服务与脚本（从原项目 configs/rootfs 复制，路径与 Fedora 一致）
+# 4d. 注入 elish-* 设备服务与脚本（源自原项目 configs/rootfs，现 vendor 于 vendor/rootfs/，路径与 Fedora 一致）
 #     排除 Arch 专属（makepkg/mkinitcpio/pacman/locale-gen/initcpio）与
 #     build-rootfs 自生成的文件（fstab/hostname/locale.conf/resolv.conf），
 #     以及 home/（本方案不预置用户）。依赖编译（libssc/hexagonrpcd）见后续阶段。
@@ -343,12 +343,12 @@ if [ ! -f "$TREE/root/build/libssc/meson.build" ]; then
     # libssc orig tarball 顶层目录即 libssc/（无需 rename）
     tar -xzf "$LIBssc_TB" -C "$TREE/root/build"
     [ -d "$TREE/root/build/libssc" ] || die "libssc 解包目录异常"
-    patch -d "$TREE/root/build/libssc" -p1 -i "$REPO/vendor/patches/libssc-error-propagation.patch"
+    patch -d "$TREE/root/build/libssc" -p1 -i "$REPO/vendor/packages/patches/libssc-error-propagation.patch"
 fi
 if [ ! -f "$TREE/root/build/iio-sensor-proxy-3.9/meson.build" ]; then
     rm -rf "$TREE/root/build/iio-sensor-proxy-3.9"
     tar -xzf "$IIO_TB" -C "$TREE/root/build"
-    patch -d "$TREE/root/build/iio-sensor-proxy-3.9" -p1 -i "$REPO/vendor/patches/0001-claim-race.patch"
+    patch -d "$TREE/root/build/iio-sensor-proxy-3.9" -p1 -i "$REPO/vendor/packages/patches/iio-sensor-proxy-claim-race.patch"
 fi
 if [ ! -f "$TREE/root/build/hexagonrpc/meson.build" ]; then
     rm -rf "$TREE/root/build/hexagonrpc"
@@ -367,7 +367,7 @@ if [ ! -f "$TREE/root/build/libgtop-2.41.3/configure" ]; then
     rm -rf "$TREE/root/build/libgtop-2.41.3"
     tar -xJf "$LIBGTOP_TB" -C "$TREE/root/build"
     [ -f "$TREE/root/build/libgtop-2.41.3/configure" ] || die "libgtop 解包目录异常"
-    patch -d "$TREE/root/build/libgtop-2.41.3" -p1 -i "$REPO/vendor/patches/libgtop-arm64-model-name.patch"
+    patch -d "$TREE/root/build/libgtop-2.41.3" -p1 -i "$REPO/vendor/packages/patches/libgtop-arm64-model-name.patch"
 fi
 
 # mesa-turnip（opt-in：--with-turnip 才下载/编译，默认镜像不含）——
@@ -394,6 +394,21 @@ if [ "$WITH_TURNIP" -eq 1 ]; then
 else
     log "mesa-turnip 未启用（默认 opt-in 跳过；需要时加 --with-turnip）"
 fi
+
+# elish-libcamera-tuning（libcamera SoftISP 调优 YAML，rpm 包装）——
+# 等价 Arch pacman NoExtract 守卫：%config(noreplace) 包升级不覆盖本地调优，
+# rpm -V 可校验，未来 libcamera 自带同名文件会 file conflict（fail-safe）。
+# spec + YAML 在 host 就位，GUEST 段 rpmbuild + dnf install。
+LIBCAMERA_TUNING_SRC="$REPO/vendor/rpm/elish-libcamera-tuning"
+[ -f "$LIBCAMERA_TUNING_SRC/elish-libcamera-tuning.spec" ] || die "缺少 $LIBCAMERA_TUNING_SRC/elish-libcamera-tuning.spec"
+rm -rf "$TREE/root/build/elish-libcamera-tuning"
+mkdir -p "$TREE/root/build/elish-libcamera-tuning"
+cp -a "$LIBCAMERA_TUNING_SRC/." "$TREE/root/build/elish-libcamera-tuning/"
+for f in ov13b10.yaml ov8856.yaml; do
+    [ -s "$TREE/root/build/elish-libcamera-tuning/$f" ] || die "缺少 $f（libcamera SoftISP 调优源）"
+done
+log "elish-libcamera-tuning spec+YAML 就绪"
+
 log "本地包源码就绪"
 
 # ---------------------------------------------------------------------------
@@ -520,7 +535,8 @@ if [ -d /root/build/qbootctl ]; then
       meson setup build --prefix=/usr --buildtype=release --wrap-mode=nodownload && \
       ninja -C build && \
       install -D -m755 build/qbootctl /usr/local/bin/qbootctl )
-    command -v qbootctl >/dev/null 2>&1 && echo 'OK: qbootctl' || echo 'WARN: qbootctl 缺失'
+    # 显式查 /usr/local/bin（env -i 的 PATH 不含它，command -v 会误报缺失）
+    [ -x /usr/local/bin/qbootctl ] && echo 'OK: qbootctl' || echo 'WARN: qbootctl 缺失'
 else
     echo 'WARN: /root/build/qbootctl 不存在，跳过 qbootctl 编译（防砖 A/B 切换将不可用）'
 fi
@@ -548,6 +564,27 @@ if [ -d /root/build/libgtop-2.41.3 ]; then
     fi
 else
     echo 'WARN: /root/build/libgtop-2.41.3 不存在，跳过 libgtop 编译（About 页处理器为空）'
+fi
+
+# --- 构建并安装 elish-libcamera-tuning（libcamera SoftISP 调优 YAML）---
+#     等价 Arch pacman NoExtract 守卫：rpm 包装 + %config(noreplace)——
+#     包升级不覆盖本地调优，rpm -V 可校验，未来 libcamera 自带同名文件会
+#     触发 file conflict（fail-safe，不静默覆盖）。纯数据 noarch 包，无编译。
+if [ -d /root/build/elish-libcamera-tuning ]; then
+    dnf -y install rpm-build >/dev/null 2>&1
+    echo '--- 构建 elish-libcamera-tuning（libcamera SoftISP 调优）---'
+    rpmbuild -bb \
+        --define "_sourcedir /root/build/elish-libcamera-tuning" \
+        /root/build/elish-libcamera-tuning/elish-libcamera-tuning.spec
+    RPM_FILE=$(find /root/rpmbuild/RPMS -name 'elish-libcamera-tuning-*.noarch.rpm' 2>/dev/null | head -1)
+    [ -n "$RPM_FILE" ] || { echo '错误: elish-libcamera-tuning rpm 构建失败' >&2; exit 1; }
+    dnf -y install "$RPM_FILE" >/dev/null 2>&1
+    rpm -q elish-libcamera-tuning || { echo '错误: elish-libcamera-tuning 未安装' >&2; exit 1; }
+    rpm -V elish-libcamera-tuning || { echo '错误: elish-libcamera-tuning 校验失败' >&2; exit 1; }
+    ls -la /usr/share/libcamera/ipa/simple/ov13b10.yaml /usr/share/libcamera/ipa/simple/ov8856.yaml
+    echo 'OK: elish-libcamera-tuning（SoftISP 调优 YAML，%config(noreplace)）'
+else
+    echo 'WARN: /root/build/elish-libcamera-tuning 不存在，跳过 SoftISP 调优 YAML（相机将回退 uncalibrated.yaml）'
 fi
 
 # --- 编译 mesa-turnip（opt-in：仅当 host 传入 --with-turnip 时执行）---
@@ -633,11 +670,11 @@ dnf -y install mpv 2>/dev/null || true
 command -v mpv >/dev/null && echo 'OK: mpv' || echo 'WARN: mpv 缺失（本地视频播放不可用）'
 
 # --- 创建系统用户（systemd-sysusers，含 fastrpc：hexagonrpcd-sdsp 以 User=fastrpc 运行）---
-#     configs/rootfs 里的 usr/lib/sysusers.d/elish-fastrpc.conf 已随 4d 复制进来。
+#     vendor/rootfs 里的 usr/lib/sysusers.d/elish-fastrpc.conf 已随 4d 复制进来。
 systemd-sysusers 2>/dev/null || true
 
 # --- 启用设备服务（对齐原项目 apply_systemd；直接建 symlink，不依赖 chroot 内 systemctl）---
-# 预置 symlink（multi-user.target.wants / timers.target.wants）已随 configs/rootfs 复制，
+# 预置 symlink（multi-user.target.wants / timers.target.wants）已随 vendor/rootfs 复制，
 # 覆盖 elish-bt-mac / elish-bt-autoconnect / elish-fastcharge / elish-powerprofiles /
 # wlp-mac / elish-flatpak-setup.timer；这里补齐需要手动 enable 的服务。
 UNIT=/etc/systemd/system
@@ -730,7 +767,7 @@ for m in "$TREE/dev/pts" "$TREE/dev" "$TREE/sys" "$TREE/proc"; do
 done
 
 # ---------------------------------------------------------------------------
-# 5b. 导出 initramfs（供 build-esp.sh 使用）
+# 5b. 导出 initramfs（供 scripts/build-esp.sh 使用）
 # ---------------------------------------------------------------------------
 mkdir -p "$REPO/output/initramfs"
 if compgen -G "$TREE/boot/initramfs*.img" >/dev/null; then
@@ -802,6 +839,19 @@ if failed:
 print("  initramfs 内容校验通过")
 PYEOF
 
+# ---------------------------------------------------------------------------
+# 5d. 校验 libcamera SoftISP 调优 YAML（等价上游 tar 可读性门禁）
+#     上游用 tar 清单断言 other-read/traverse；本流水线无 tar 打包（mkfs.ext4
+#     + rsync 直写），改为在树内做等价校验：YAML 存在且非空、文件 other-readable、
+#     目录 other-traversable（libcamera 以普通用户读取 IPA 调优）。
+# ---------------------------------------------------------------------------
+for f in usr/share/libcamera/ipa/simple/ov13b10.yaml usr/share/libcamera/ipa/simple/ov8856.yaml; do
+    [ -s "$TREE/$f" ] || die "缺少或为空: $f（libcamera 将回退 uncalibrated.yaml，见 vendor/rpm/elish-libcamera-tuning）"
+done
+libcam_unreadable=$(find "$TREE/usr/share/libcamera" \
+    \( -type f ! -perm -004 \) -o \( -type d ! -perm -001 \) 2>/dev/null || true)
+[ -z "$libcam_unreadable" ] || die "libcamera 路径缺少 other-read/traverse 权限: $libcam_unreadable"
+log "libcamera 调优 YAML 校验通过（存在 + other-read/traverse）"
 
 # ---------------------------------------------------------------------------
 # 6. 打包 ext4 镜像（mkfs.ext4 + 复制）

@@ -1,0 +1,13 @@
+[Unit]
+Description=elish debug consoles (USB CDC-ACM, netconsole, kernel hang detectors)
+ConditionKernelCommandLine=elish.debug=1
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/elish-debug-mode start
+ExecStop=/usr/local/bin/elish-debug-mode stop
+
+[Install]
+WantedBy=multi-user.target

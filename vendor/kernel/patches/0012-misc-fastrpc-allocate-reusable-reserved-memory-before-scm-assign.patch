@@ -1,0 +1,327 @@
+Subject: [PATCH] misc: fastrpc: allocate reserved memory before SCM assign
+
+The upstream change "misc: fastrpc: Allocate entire reserved memory
+for Audio PD in probe" replaced the runtime remote-heap allocation
+with a probe-time qcom_scm_assign_mem() of the reserved-memory range.
+It never allocates that range from the DMA pool, so for shared-dma-pool
+nodes with "reusable" (sm8250 and other SoCs) the pages remain free in
+the buddy allocator as MIGRATE_CMA while ownership has been transferred
+to LPASS/ADSP_HEAP.  Any HLOS access through CMA, dma-heap or page
+migration then touches XPU-protected memory and can hang the CPU.
+
+Allocate the entire region with dma_alloc_attrs(...,
+DMA_ATTR_NO_KERNEL_MAPPING) before assigning it, verify that the DMA
+address matches the reserved-memory range, and release it back to the
+HLOS and the DMA pool on remove.  Fixed reserved-memory regions not
+backed by a DMA pool keep their previous handling: those pages are
+never in the buddy allocator.
+
+Driver remove does not run on reboot, so a warm reset leaves the XPU
+assignment in place even when the Audio PD never received the heap.
+Add a reboot notifier that returns the region to the HLOS in that case;
+if the Audio PD was initialized, leave it assigned because the DSP may
+still use it.
+
+Also set the DMA mask before of_reserved_mem_device_init_by_idx() so
+the coherent pool is validated with the real mask, and release the
+reserved-memory device reference on probe failure and remove.
+---
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -16,6 +16,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/sort.h>
+ #include <linux/of_platform.h>
++#include <linux/reboot.h>
+ #include <linux/rpmsg.h>
+ #include <linux/scatterlist.h>
+ #include <linux/slab.h>
+@@ -317,6 +318,9 @@
+ 	/* Audio PD reserved remote heap region */
+ 	phys_addr_t remote_heap_addr;
+ 	u64 remote_heap_size;
++	void *remote_heap_cookie;
++	bool remote_heap_assigned;
++	struct notifier_block reboot_nb;
+ 	u32 dsp_attributes[FASTRPC_MAX_DSP_ATTRIBUTES];
+ 	struct fastrpc_device *secure_fdevice;
+ 	struct fastrpc_device *fdevice;
+@@ -2504,6 +2508,73 @@
+ 	{},
+ };
+ 
++static void fastrpc_release_reserved_mem(struct fastrpc_channel_ctx *cctx,
++					 struct device *rdev)
++{
++	u64 src_perms = 0;
++	struct qcom_scm_vmperm dst_perms;
++	int err, i;
++
++	if (!cctx->remote_heap_size && !cctx->remote_heap_cookie)
++		return;
++
++	if (cctx->remote_heap_assigned) {
++		for (i = 0; i < cctx->vmcount; i++)
++			src_perms |= BIT(cctx->vmperms[i].vmid);
++
++		dst_perms.vmid = QCOM_SCM_VMID_HLOS;
++		dst_perms.perm = QCOM_SCM_PERM_RWX;
++
++		err = qcom_scm_assign_mem(cctx->remote_heap_addr,
++					  cctx->remote_heap_size, &src_perms,
++					  &dst_perms, 1);
++		if (err) {
++			dev_err(rdev,
++				"Failed to assign memory back to HLOS: addr %pa size %#llx err %d\n",
++				&cctx->remote_heap_addr,
++				cctx->remote_heap_size, err);
++			return;
++		}
++		cctx->remote_heap_assigned = false;
++	}
++
++	if (cctx->remote_heap_cookie) {
++		dma_free_attrs(rdev, cctx->remote_heap_size,
++			       cctx->remote_heap_cookie,
++			       cctx->remote_heap_addr,
++			       DMA_ATTR_NO_KERNEL_MAPPING);
++		cctx->remote_heap_cookie = NULL;
++	}
++
++	cctx->remote_heap_addr = 0;
++	cctx->remote_heap_size = 0;
++}
++
++static int fastrpc_reboot_notify(struct notifier_block *nb,
++				 unsigned long action, void *data)
++{
++	struct fastrpc_channel_ctx *cctx = container_of(nb,
++			struct fastrpc_channel_ctx, reboot_nb);
++	struct device *rdev;
++	unsigned long flags;
++	bool audio_init_mem;
++
++	spin_lock_irqsave(&cctx->lock, flags);
++	rdev = cctx->rpdev ? &cctx->rpdev->dev : NULL;
++	audio_init_mem = cctx->audio_init_mem;
++	spin_unlock_irqrestore(&cctx->lock, flags);
++
++	/*
++	 * Driver remove does not run on reboot.  When the Audio PD never
++	 * received the remote heap address, return the region to the HLOS
++	 * so a warm reset does not leave XPU-protected pages behind.
++	 */
++	if (rdev && !audio_init_mem)
++		fastrpc_release_reserved_mem(cctx, rdev);
++
++	return NOTIFY_DONE;
++}
++
+ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
+ 				     struct device *rdev, u32 domain_id)
+ {
+@@ -2526,21 +2597,59 @@
+ 	}
+ 
+ 	/*
++	 * If the region is backed by a DMA pool, allocate it before
++	 * assigning it to remote processors.  Reusable CMA pages are still
++	 * in the buddy allocator as MIGRATE_CMA until allocated, so
++	 * assigning them to another VMID while they remain allocatable
++	 * lets the HLOS touch memory owned by the DSP and hangs the CPU.
++	 */
++	if (rdev->cma_area || rdev->dma_mem) {
++		dma_addr_t dma_addr;
++		void *cookie;
++
++		cookie = dma_alloc_attrs(rdev, resource_size(&res), &dma_addr,
++					 GFP_KERNEL,
++					 DMA_ATTR_NO_KERNEL_MAPPING);
++		if (!cookie) {
++			dev_err(rdev, "failed to allocate reserved heap %pR\n",
++				&res);
++			return -ENOMEM;
++		}
++
++		if (dma_addr != res.start) {
++			dev_err(rdev,
++				"reserved heap allocated at %pad, expected %pa\n",
++				&dma_addr, &res.start);
++			dma_free_attrs(rdev, resource_size(&res), cookie,
++				       dma_addr, DMA_ATTR_NO_KERNEL_MAPPING);
++			return -ENOMEM;
++		}
++
++		cctx->remote_heap_cookie = cookie;
++	}
++
++	/*
+ 	 * Audio PD (ADSP) is a static PD: cache the region so its lifetime
+ 	 * is tied to the rpmsg channel instead of being controlled by
+ 	 * userspace.
+ 	 */
+-	if (domain_id == ADSP_DOMAIN_ID) {
+-		cctx->remote_heap_addr = res.start;
+-		cctx->remote_heap_size = resource_size(&res);
+-	}
++	cctx->remote_heap_addr = res.start;
++	cctx->remote_heap_size = resource_size(&res);
+ 
+ 	if (!cctx->vmcount)
+ 		return 0;
+ 
+ 	src_perms = BIT(QCOM_SCM_VMID_HLOS);
+-	return qcom_scm_assign_mem(res.start, resource_size(&res), &src_perms,
++	err = qcom_scm_assign_mem(cctx->remote_heap_addr,
++				  cctx->remote_heap_size, &src_perms,
+ 				  cctx->vmperms, cctx->vmcount);
++	if (err) {
++		fastrpc_release_reserved_mem(cctx, rdev);
++		return err;
++	}
++	cctx->remote_heap_assigned = true;
++
++	return 0;
+ }
+ 
+ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+@@ -2568,11 +2677,8 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0))
+-		dev_info(rdev, "no reserved DMA memory for FASTRPC\n");
+-
+ 	vmcount = of_property_read_variable_u32_array(rdev->of_node,
+-				"qcom,vmids", &vmids[0], 0, FASTRPC_MAX_VMIDS);
++					"qcom,vmids", &vmids[0], 0, FASTRPC_MAX_VMIDS);
+ 	if (vmcount < 0)
+ 		vmcount = 0;
+ 	else if (!qcom_scm_is_available())
+@@ -2582,6 +2688,12 @@
+ 	if (!data)
+ 		return -ENOMEM;
+ 
++	rdev->dma_mask = &data->dma_mask;
++	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
++
++	if (of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0))
++		dev_info(rdev, "no reserved DMA memory for FASTRPC\n");
++
+ 	if (vmcount) {
+ 		data->vmcount = vmcount;
+ 		for (i = 0; i < data->vmcount; i++) {
+@@ -2592,7 +2704,7 @@
+ 
+ 	err = fastrpc_init_reserved_mem(data, rdev, domain_id);
+ 	if (err)
+-		goto err_free_data;
++		goto err_deregister_fdev;
+ 
+ 	secure_dsp = !(of_property_read_bool(rdev->of_node, "qcom,non-secure-domain"));
+ 	data->secure = secure_dsp;
+@@ -2608,7 +2720,7 @@
+ 		data->unsigned_support = false;
+ 		err = fastrpc_device_register(rdev, data, secure_dsp, domain);
+ 		if (err)
+-			goto err_free_data;
++			goto err_deregister_fdev;
+ 		break;
+ 	case CDSP_DOMAIN_ID:
+ 	case GDSP_DOMAIN_ID:
+@@ -2616,7 +2728,7 @@
+ 		/* Create both device nodes so that we can allow both Signed and Unsigned PD */
+ 		err = fastrpc_device_register(rdev, data, true, domain);
+ 		if (err)
+-			goto err_free_data;
++			goto err_deregister_fdev;
+ 
+ 		err = fastrpc_device_register(rdev, data, false, domain);
+ 		if (err)
+@@ -2624,14 +2736,12 @@
+ 		break;
+ 	default:
+ 		err = -EINVAL;
+-		goto err_free_data;
++		goto err_deregister_fdev;
+ 	}
+ 
+ 	kref_init(&data->refcount);
+ 	atomic_set(&data->ctx_seq, 0);
+ 
+-	rdev->dma_mask = &data->dma_mask;
+-	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
+ 	INIT_LIST_HEAD(&data->users);
+ 	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
+ 	spin_lock_init(&data->lock);
+@@ -2642,17 +2752,27 @@
+ 
+ 	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
+ 	if (err)
+-		goto err_deregister_fdev;
++		goto err_depopulate;
++
++	data->reboot_nb.notifier_call = fastrpc_reboot_notify;
++	err = register_reboot_notifier(&data->reboot_nb);
++	if (err) {
++		dev_err(rdev, "failed to register reboot notifier: %d\n", err);
++		goto err_depopulate;
++	}
+ 
+ 	return 0;
+ 
++err_depopulate:
++	of_platform_depopulate(&rpdev->dev);
+ err_deregister_fdev:
+ 	if (data->fdevice)
+ 		misc_deregister(&data->fdevice->miscdev);
+ 	if (data->secure_fdevice)
+ 		misc_deregister(&data->secure_fdevice->miscdev);
+-
+-err_free_data:
++	fastrpc_release_reserved_mem(data, rdev);
++	of_reserved_mem_device_release(rdev);
++	dev_set_drvdata(rdev, NULL);
+ 	kfree(data);
+ 	return err;
+ }
+@@ -2676,6 +2796,8 @@
+ 	struct fastrpc_user *user;
+ 	unsigned long flags;
+ 
++	unregister_reboot_notifier(&cctx->reboot_nb);
++
+ 	/* No invocations past this point */
+ 	spin_lock_irqsave(&cctx->lock, flags);
+ 	cctx->rpdev = NULL;
+@@ -2692,27 +2814,11 @@
+ 	list_for_each_entry_safe(buf, b, &cctx->invoke_interrupted_mmaps, node)
+ 		list_del(&buf->node);
+ 
+-	if (cctx->remote_heap_size && cctx->vmcount) {
+-		u64 src_perms = 0;
+-		int err, i;
+-		struct qcom_scm_vmperm dst_perms;
+-
+-		for (i = 0; i < cctx->vmcount; i++)
+-			src_perms |= BIT(cctx->vmperms[i].vmid);
+-
+-		dst_perms.vmid = QCOM_SCM_VMID_HLOS;
+-		dst_perms.perm = QCOM_SCM_PERM_RWX;
+-
+-		err = qcom_scm_assign_mem(cctx->remote_heap_addr,
+-					  cctx->remote_heap_size, &src_perms,
+-					  &dst_perms, 1);
+-		if (err)
+-			dev_err(&rpdev->dev,
+-				"Failed to assign memory back to HLOS: addr %pa size %#llx err %d\n",
+-				&cctx->remote_heap_addr, cctx->remote_heap_size, err);
+-	}
++	fastrpc_release_reserved_mem(cctx, &rpdev->dev);
+ 
+ 	of_platform_depopulate(&rpdev->dev);
++	of_reserved_mem_device_release(&rpdev->dev);
++	dev_set_drvdata(&rpdev->dev, NULL);
+ 
+ 	fastrpc_channel_ctx_put(cctx);
+ }

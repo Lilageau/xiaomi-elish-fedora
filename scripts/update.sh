@@ -122,7 +122,7 @@ else
 
     # 备份现有内核件到 rootfs 侧（ESP 空间有限，备份放 /var）
     mkdir -p "$BACKUP/boot"
-    for f in vmlinuz initramfs.img initramfs-fallback.img \
+    for f in vmlinuz initramfs.img \
              dtbs/qcom/sm8250-xiaomi-elish-csot.dtb dtbs/qcom/sm8250-xiaomi-elish-boe.dtb; do
         [ -f "$MNT/$f" ] && cp -f "$MNT/$f" "$BACKUP/boot/$(basename "$f")" 2>/dev/null
     done
@@ -139,10 +139,6 @@ else
 
     replace_file "$PKG_DIR/boot/vmlinuz"    "/vmlinuz"
     replace_file "$PKG_DIR/boot/initramfs.img" "/initramfs.img"
-    # 若 esp 上存在 fallback initramfs，同步替换为新版（保持 entry 可用）
-    if [ -f "$MNT/initramfs-fallback.img" ]; then
-        replace_file "$PKG_DIR/boot/initramfs.img" "/initramfs-fallback.img"
-    fi
     replace_file "$PKG_DIR/boot/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb" "/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb"
     replace_file "$PKG_DIR/boot/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb"  "/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb"
 

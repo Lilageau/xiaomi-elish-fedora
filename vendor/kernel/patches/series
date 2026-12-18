@@ -7,3 +7,6 @@
 0007-drm-panel-nt36523-round-up-elish-clock.patch
 0008-elish-camera-rotation-landscape.patch
 0009-ov8856-ov13b10-drop-flip-controls.patch
+0010-elish-camera-flash-leds-link.patch
+0011-ov13b10-ov8856-get-selection.patch
+0012-misc-fastrpc-allocate-reusable-reserved-memory-before-scm-assign.patch

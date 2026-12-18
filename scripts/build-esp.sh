@@ -10,18 +10,20 @@
 #   - 内核/initramfs/loader entry 使用 Fedora 命名
 #
 # 用法:
-#   build-esp.sh --kernel <Image> --initrd <file> --dtb-csot <file> --dtb-boe <file>
+#   scripts/build-esp.sh --kernel <Image> --initrd <file> --dtb-csot <file> --dtb-boe <file>
 #                --out-dir <dir> [--panel csot|boe|both] [--cmdline "..."]
 #                [--efi <BOOTAA64.EFI>]
-#   --dtb-csot / --dtb-boe 均必填：镜像内同时放两个面板的 DTB + 4 个 entry，
-#   仅 loader.conf default 随 --panel 变化（刷错面板仍可在 boot menu 救回）。
+#   --dtb-csot / --dtb-boe 均必填：镜像内同时放两个面板的 DTB + 4 个 entry
+#   （每面板：常规 + debug），仅 loader.conf default 随 --panel 变化
+#   （刷错面板仍可在 boot menu 救回）。debug 条目带 elish.debug=1（Debug Mode
+#   观测：挂死/锁死检测器 + elish-debug.service），日常条目以 nowatchdog 关闭检测器。
 #
 # --efi 可省略：缺省自动从 Fedora 仓库下载 systemd-boot-unsigned rpm 并提取
 # systemd-bootaa64.efi 到 output/efi/BOOTAA64.EFI（URL+sha256 固化，见 fetch_systemd_boot）。
 # =============================================================================
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 log() { printf '[build-esp] %s\n' "$*"; }
 die() { printf '[build-esp] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -32,7 +34,7 @@ SD_BOOT_URL="https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everythin
 SD_BOOT_SHA256="63201c90d8809b520a011f213d88ecbdbd9bcc81ae66a9ebb86132ac9537fd19"
 
 fetch_systemd_boot() { # $1=dest
-  local dest="$1" dl="$SCRIPT_DIR/.build/dl" tmp
+  local dest="$1" dl="$REPO_DIR/.build/dl" tmp
   local rpm="$dl/systemd-boot-unsigned-262-3.fc45.aarch64.rpm"
   command -v bsdtar >/dev/null || command -v rpm2cpio >/dev/null || die "缺 bsdtar(libarchive-tools) 或 rpm2cpio(rpm)"
   command -v cpio >/dev/null || die "缺 cpio"
@@ -58,7 +60,6 @@ fetch_systemd_boot() { # $1=dest
 
 KERNEL=""
 INITRD=""
-INITRD_FB=""
 DTB_CSOT=""
 DTB_BOE=""
 EFI=""
@@ -66,13 +67,16 @@ OUT_DIR=""
 SIZE_MIB=384
 PANEL="csot"
 CMDLINE="quiet rootwait root=PARTLABEL=linux rootfstype=ext4 console=tty0 loglevel=4 systemd.gpt_auto=no cma=256M"
+# daily/debug 模式差异（对齐上游 make-esp-image.sh）：检测器编译内置（vendor/kernel/fragments/92），
+# 日常条目用 nowatchdog 等关闭（零周期扫描成本），debug 条目开启观测 + 伪 NMI 回溯。
+DAILY_CMDLINE_EXTRA="nowatchdog workqueue.watchdog_thresh=0"
+DEBUG_CMDLINE_EXTRA="elish.debug=1 ignore_loglevel irqchip.gicv3_pseudo_nmi=1 workqueue.watchdog_thresh=30 sysrq_always_enabled systemd.debug-shell=1"
 LABEL="ELISH_ESP"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --kernel)   KERNEL="${2:?}"; shift 2 ;;
     --initrd)   INITRD="${2:?}"; shift 2 ;;
-    --initrd-fb) INITRD_FB="${2:?}"; shift 2 ;;
     --dtb-csot) DTB_CSOT="${2:?}"; shift 2 ;;
     --dtb-boe)  DTB_BOE="${2:?}"; shift 2 ;;
     --efi)      EFI="${2:?}"; shift 2 ;;
@@ -88,7 +92,7 @@ done
 [ -n "$KERNEL" ] && [ -n "$OUT_DIR" ] || die "--kernel --out-dir 必填"
 [ -f "$KERNEL" ] || die "no kernel: $KERNEL"
 if [ -z "$EFI" ]; then
-  EFI="$SCRIPT_DIR/output/efi/BOOTAA64.EFI"
+  EFI="$REPO_DIR/output/efi/BOOTAA64.EFI"
 fi
 [ -f "$EFI" ] || fetch_systemd_boot "$EFI"
 [ -s "$INITRD" ] || die "no/empty initrd: $INITRD"
@@ -102,20 +106,34 @@ command -v mdir >/dev/null || die "缺 mdir（mtools）"
 
 mkdir -p "$OUT_DIR"
 
-write_entry() { # $1=dest $2=title $3=initrd basename $4=panel
-  local initrd_line=""
+build_daily_cmdline() {
+  printf '%s %s' "$CMDLINE" "$DAILY_CMDLINE_EXTRA"
+}
+
+build_debug_cmdline() {
+  local base="$CMDLINE"
+  # 串口控制台：debug 模式把内核 printk 同时导出到 USB CDC-ACM（ttyGS0）。
+  case " $base " in
+    *" console=tty0 "*) base="${base/console=tty0/console=ttyGS0,115200 console=tty0}" ;;
+    *) base="$base console=ttyGS0,115200 console=tty0" ;;
+  esac
+  printf '%s %s' "$base" "$DEBUG_CMDLINE_EXTRA"
+}
+
+write_entry() { # $1=dest $2=title $3=initrd basename $4=panel [$5=options]
+  local initrd_line="" opts="${5:-$(build_daily_cmdline)}"
   [ -n "$3" ] && initrd_line="initrd $3"$'\n'
   {
     printf 'title   %s\n' "$2"
     printf 'linux   /vmlinuz\n'
     printf '%s' "$initrd_line"
     printf 'devicetree /dtbs/qcom/sm8250-xiaomi-elish-%s.dtb\n' "$4"
-    printf 'options %s\n' "$CMDLINE"
+    printf 'options %s\n' "$opts"
   } >"$1"
 }
 
 build_one() { # $1=panel
-  local panel="$1" img="$OUT_DIR/esp-$1.img" work def ep
+  local panel="$1" img="$OUT_DIR/esp-$1.img" work def ep DEBUG_OPTS
   log "构建 esp-$panel.img ($SIZE_MIB MiB)"
   rm -f -- "$img"
   truncate -s "$((SIZE_MIB * 1024 * 1024))" "$img"
@@ -129,27 +147,26 @@ build_one() { # $1=panel
   cp -- "$EFI" "$work/EFI/systemd/systemd-bootaa64.efi"
   cp -- "$KERNEL" "$work/vmlinuz"
   [ -n "$INITRD" ] && cp -- "$INITRD" "$work/initramfs.img"
-  [ -n "$INITRD_FB" ] && cp -- "$INITRD_FB" "$work/initramfs-fallback.img"
 
   def="fedora-elish-$panel.conf"
   printf 'default %s\ntimeout 3\nconsole-mode max\neditor no\n' "$def" >"$work/loader/loader.conf"
 
-  # 容错：无论面板，都放进 csot + boe 两个 DTB 和 4 个 entry（每面板 + fallback），
-  # 仅 loader.conf 的 default 指向当前面板。这样即使刷错面板（csot/boe 混淆），
-  # 镜像里仍有另一面板的 DTB + entry，可在 boot menu 手动选对应 entry 救回，
-  # 避免「镜像根本没有对应 DTB → 无法启动」。对齐原项目 make-esp-image.sh 的
-  # 「双 DTB + 4 entries」容错设计。
+  # 容错：无论面板，都放进 csot + boe 两个 DTB 和 4 个 entry（每面板：常规 +
+  # debug），仅 loader.conf 的 default 指向当前面板。这样即使刷错面板
+  # （csot/boe 混淆），镜像里仍有另一面板的 DTB + entry，可在 boot menu 手动选
+  # 对应 entry 救回，避免「镜像根本没有对应 DTB → 无法启动」。对齐原项目
+  # make-esp-image.sh 的「双 DTB + 多 entry」容错设计，并含 Debug Mode 双入口。
   [ -f "$DTB_CSOT" ] || die "缺 DTB_CSOT: ${DTB_CSOT:-（未传 --dtb-csot）}"
   [ -f "$DTB_BOE" ]  || die "缺 DTB_BOE: ${DTB_BOE:-（未传 --dtb-boe）}"
   cp -- "$DTB_CSOT" "$work/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb"
   cp -- "$DTB_BOE"  "$work/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb"
+  DEBUG_OPTS="$(build_debug_cmdline)"
   for p in csot boe; do
     write_entry "$work/loader/entries/fedora-elish-$p.conf" \
       "Fedora elish ($p panel)" "/initramfs.img" "$p"
-    if [ -n "$INITRD_FB" ]; then
-      write_entry "$work/loader/entries/fedora-elish-$p-fallback.conf" \
-        "Fedora elish ($p panel, fallback)" "/initramfs-fallback.img" "$p"
-    fi
+    # Debug Mode 条目（elish.debug=1 → elish-debug.service 激活挂死/锁死观测）
+    write_entry "$work/loader/entries/fedora-elish-$p-debug.conf" \
+      "Fedora elish ($p panel, debug)" "/initramfs.img" "$p" "$DEBUG_OPTS"
   done
 
   export MTOOLS_SKIP_CHECK=1
@@ -158,7 +175,6 @@ build_one() { # $1=panel
   mcopy -o -i "$img" "$work/EFI/systemd/systemd-bootaa64.efi" ::/EFI/systemd/systemd-bootaa64.efi || die "mcopy systemd EFI 失败"
   mcopy -o -i "$img" "$work/vmlinuz" ::/vmlinuz || die "mcopy kernel 失败"
   mcopy -o -i "$img" "$work/initramfs.img" ::/initramfs.img || die "mcopy initrd 失败"
-  [ -n "$INITRD_FB" ] && mcopy -o -i "$img" "$work/initramfs-fallback.img" ::/initramfs-fallback.img
   mcopy -o -i "$img" "$work"/dtbs/qcom/*.dtb ::/dtbs/qcom/ || die "mcopy dtb 失败"
   mcopy -o -i "$img" "$work/loader/loader.conf" ::/loader/loader.conf || die "mcopy loader.conf 失败"
   mcopy -o -i "$img" "$work"/loader/entries/*.conf ::/loader/entries/ || die "mcopy entries 失败"
@@ -205,15 +221,10 @@ PY
   # 校验 3：mdir 确认 entry 引用的内核/initramfs/DTB 都真实存在于镜像内（双 DTB + 4 entry）
   for f in /EFI/BOOT/BOOTAA64.EFI /EFI/systemd/systemd-bootaa64.efi /loader/loader.conf /vmlinuz /initramfs.img \
            /dtbs/qcom/sm8250-xiaomi-elish-csot.dtb /dtbs/qcom/sm8250-xiaomi-elish-boe.dtb \
-           /loader/entries/fedora-elish-csot.conf /loader/entries/fedora-elish-boe.conf; do
+           /loader/entries/fedora-elish-csot.conf /loader/entries/fedora-elish-boe.conf \
+           /loader/entries/fedora-elish-csot-debug.conf /loader/entries/fedora-elish-boe-debug.conf; do
     mdir -i "$img" </dev/null "::${f}" >/dev/null 2>&1 || die "$img: ${f} 缺失或不可读"
   done
-  if [ -n "$INITRD_FB" ]; then
-    for f in /initramfs-fallback.img \
-             /loader/entries/fedora-elish-csot-fallback.conf /loader/entries/fedora-elish-boe-fallback.conf; do
-      mdir -i "$img" </dev/null "::${f}" >/dev/null 2>&1 || die "$img: ${f} 缺失或不可读"
-    done
-  fi
   log "mdir: 所有 loader 文件存在（双面板容错）"
 
   # 校验 4：契约校验（对齐上游 verify-boot-payload.sh 的 check_entry）
@@ -226,11 +237,7 @@ PY
     || die "$img: default 指向不存在的 entry: $default_entry"
   for en in fedora-elish-csot fedora-elish-boe; do
     ep=$(echo "$en" | grep -oE 'csot|boe')
-    if [ -n "$INITRD_FB" ]; then
-      names="$en $en-fallback"
-    else
-      names="$en"
-    fi
+    names="$en $en-debug"
     for n in $names; do
       entry=$(mtype -i "$img" "::/loader/entries/$n.conf" 2>/dev/null) \
         || die "$img: 读取 /loader/entries/$n.conf 失败"
@@ -238,9 +245,19 @@ PY
       echo "$entry" | grep -q 'rootfstype=ext4' || die "$img: $n.conf 缺 rootfstype=ext4"
       echo "$entry" | grep -q "sm8250-xiaomi-elish-$ep.dtb" \
         || die "$img: $n.conf 的 devicetree 与面板 $ep 不匹配"
+      # 模式标记（P2 Debug Mode 双入口契约）：debug 条目必须携带 elish.debug=1；
+      # daily 条目必须用 nowatchdog 关闭编译内置的锁死检测器。
+      case "$n" in
+        *-debug)
+          echo "$entry" | grep -q 'elish.debug=1' || die "$img: $n.conf 缺 elish.debug=1（Debug Mode 入口）"
+          ;;
+        *)
+          echo "$entry" | grep -q 'nowatchdog' || die "$img: $n.conf 缺 nowatchdog（daily 条目须关闭锁死检测器）"
+          ;;
+      esac
     done
   done
-  log "契约校验通过：default + root=PARTLABEL=linux + rootfstype=ext4 + 面板 DTB"
+  log "契约校验通过：default + root=PARTLABEL=linux + rootfstype=ext4 + 面板 DTB + daily/debug 模式标记"
 
   ( cd "$OUT_DIR" && sha256sum "esp-$1.img" >"esp-$1.img.sha256" )
   log "esp-$panel.img $(stat -c%s "$img") bytes"

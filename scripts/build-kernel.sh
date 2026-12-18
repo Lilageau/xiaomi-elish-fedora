@@ -3,12 +3,13 @@
 # build-kernel.sh — Fedora 版内核构建（xiaomi-elish / SM8250）
 #
 # 复用原项目 Magma-71453/xiaomi-mipad5pro-archlinuxarm 的 elish-7.3.8 内核源码
-# （mainline v7.3.8 + SM8250 设备 delta）、9 个补丁和基础 config，
-# 仅替换 fragments（ext4 根分区 / btrfs 保留内置 / f2fs 移除 + 蓝牙补全 + THP），
+# （mainline v7.3.8 + SM8250 设备 delta）、12 个补丁和基础 config，
+# 仅替换 fragments（ext4 根分区 / btrfs 保留内置 / f2fs 移除 + 蓝牙补全 + THP
+# + GPU 温控 + 相机支持 + Debug 观测，共 7 个），
 # 跳过 Arch 专属的 headers 导出和 pacman 打包。
 #
 # 产物: output/kernel/{Image, Image.gz, dtbs/qcom/*.dtb, modules.tar.zst, config-fedora, SHA256SUMS}
-# 用法: bash build-kernel.sh    （环境变量可覆盖 JOBS / REPO_DIR 等）
+# 用法: bash scripts/build-kernel.sh    （环境变量可覆盖 JOBS / REPO_DIR 等）
 # =============================================================================
 set -euo pipefail
 
@@ -18,7 +19,7 @@ trap 'rc=$?; echo "[build-kernel-fedora] FAILED stage=${STAGE} rc=${rc}" >&2' ER
 # 可选：原项目路径。仅用于复用其已预热的下载缓存（内核源码 tarball），
 # 加速重复构建；不设置时本项目独立下载，无任何硬编码依赖。
 REPO_DIR="${REPO_DIR:-}"
-FEDORA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FEDORA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 KERNEL_TAG="${KERNEL_TAG:-elish-7.3.8}"
 KERNEL_SRC_NAME="linux-$KERNEL_TAG"
@@ -27,7 +28,7 @@ KERNEL_SHA512="${KERNEL_SHA512:-3b9d89effded10222a842794a3d62a3aa47babadc95fd0fd
 
 # 内核 base config + 补丁已 vendor 进本项目（见 vendor/kernel/），不再依赖原项目。
 CFG_IN="$FEDORA_DIR/vendor/kernel/config-postmarketos-qcom-sm8250.aarch64"
-FRAG_DIR="$FEDORA_DIR/fragments"
+FRAG_DIR="$FEDORA_DIR/vendor/kernel/fragments"
 PATCH_DIR="$FEDORA_DIR/vendor/kernel/patches"
 
 BUILD_DIR="$FEDORA_DIR/.build"
@@ -124,7 +125,16 @@ configure() {
   # config 硬性断言（对齐原项目 config-requirements 机制，仅保留本项目用到的符号）：
   # olddefconfig 可能静默丢弃 fragment 符号，缺失时必须失败而不是带病出包。
   grep -qx 'CONFIG_SECURITY_LANDLOCK=y' "$OBJ_DIR/.config" || die "CONFIG_SECURITY_LANDLOCK 不是 =y（Flatpak 沙箱依赖）"
-  grep -qx 'CONFIG_DEVFREQ_THERMAL=y' "$OBJ_DIR/.config" || die "CONFIG_DEVFREQ_THERMAL 不是 =y（GPU 温控依赖，见 fragments/90-devfreq-thermal.config）"
+  grep -qx 'CONFIG_DEVFREQ_THERMAL=y' "$OBJ_DIR/.config" || die "CONFIG_DEVFREQ_THERMAL 不是 =y（GPU 温控依赖，见 vendor/kernel/fragments/90-devfreq-thermal.config）"
+  # 相机 M3 支持（B-202/B-203，见 vendor/kernel/fragments/91-camera-support.config + 补丁 0010/0011）：
+  grep -qx 'CONFIG_V4L2_FLASH_LED_CLASS=y' "$OBJ_DIR/.config" || die "CONFIG_V4L2_FLASH_LED_CLASS 不是 =y（闪光灯 V4L2 子设备依赖，见 vendor/kernel/fragments/91-camera-support.config）"
+  grep -qx 'CONFIG_VIDEO_DW9714=m' "$OBJ_DIR/.config" || die "CONFIG_VIDEO_DW9714 不是 =m（对焦马达 VCM 依赖，见 vendor/kernel/fragments/91-camera-support.config）"
+  # Debug Mode 观测（B-205/B-208 排查基础设施，见 vendor/kernel/fragments/92-debug-observability.config）：
+  # 检测器编译内置、日常引导由 cmdline nowatchdog 关闭，debug 引导项开启（elish.debug=1）。
+  grep -qx 'CONFIG_DETECT_HUNG_TASK=y' "$OBJ_DIR/.config" || die "CONFIG_DETECT_HUNG_TASK 不是 =y（D-state 挂死检测，见 vendor/kernel/fragments/92-debug-observability.config）"
+  grep -qx 'CONFIG_SOFTLOCKUP_DETECTOR=y' "$OBJ_DIR/.config" || die "CONFIG_SOFTLOCKUP_DETECTOR 不是 =y（软锁死检测，见 vendor/kernel/fragments/92-debug-observability.config）"
+  grep -qx 'CONFIG_HARDLOCKUP_DETECTOR=y' "$OBJ_DIR/.config" || die "CONFIG_HARDLOCKUP_DETECTOR 不是 =y（硬锁死检测，见 vendor/kernel/fragments/92-debug-observability.config）"
+  grep -qx 'CONFIG_ARM64_PSEUDO_NMI=y' "$OBJ_DIR/.config" || die "CONFIG_ARM64_PSEUDO_NMI 不是 =y（伪 NMI 回溯，见 vendor/kernel/fragments/92-debug-observability.config）"
   log "config ready: $(grep -c '=y$' "$OBJ_DIR/.config") =y symbols, EXT4=y, EFI_STUB=$(grep -c '^CONFIG_EFI_STUB=y$' "$OBJ_DIR/.config")"
 }
 

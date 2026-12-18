@@ -4,15 +4,15 @@
 #
 #   从 git 与构建产物中取件，组装设备端增量更新包并打成确定性 tar.gz：
 #     update.sh            ← scripts/update.sh（git）
-#     boot/vmlinuz         ← output/kernel/Image（build-kernel.sh）
-#     boot/initramfs.img   ← output/initramfs/initramfs-<TO>.img（build-rootfs.sh）
-#     boot/dtbs/qcom/*.dtb ← output/kernel/dtbs/qcom/（build-kernel.sh）
-#     modules.tar.zst      ← output/kernel/modules.tar.zst（build-kernel.sh）
+#     boot/vmlinuz         ← output/kernel/Image（scripts/build-kernel.sh）
+#     boot/initramfs.img   ← output/initramfs/initramfs-<TO>.img（scripts/build-rootfs.sh）
+#     boot/dtbs/qcom/*.dtb ← output/kernel/dtbs/qcom/（scripts/build-kernel.sh）
+#     modules.tar.zst      ← output/kernel/modules.tar.zst（scripts/build-kernel.sh）
 #     rootfs-delta/dnf5-repos/*.repo ← .build/rootfs/tree/usr/share/dnf5/repos.d/
-#                                      （build-rootfs.sh 的 USTC 换源产物）
+#                                      （scripts/build-rootfs.sh 的 USTC 换源产物）
 #     UPDATE-META / README.md / SHA256SUMS ← 本脚本按版本参数生成
 #
-#   前置：已按序跑完 build-kernel.sh 与 build-rootfs.sh（见 README §三）。
+#   前置：已按序跑完 scripts/build-kernel.sh 与 scripts/build-rootfs.sh（见 README §三）。
 #
 #   用法:
 #     bash scripts/build-update.sh \
@@ -55,12 +55,12 @@ INITRAMFS="$REPO/output/initramfs/initramfs-$KTO.img"
 REPOS_TREE="$REPO/.build/rootfs/tree/usr/share/dnf5/repos.d"
 
 [ -f "$REPO/scripts/update.sh" ]        || die "缺 scripts/update.sh"
-[ -f "$KERNEL_OUT/Image" ]              || die "缺 output/kernel/Image（先跑 build-kernel.sh）"
-[ -f "$KERNEL_OUT/modules.tar.zst" ]    || die "缺 output/kernel/modules.tar.zst（先跑 build-kernel.sh）"
-[ -f "$KERNEL_OUT/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb" ] || die "缺 csot DTB（先跑 build-kernel.sh）"
-[ -f "$KERNEL_OUT/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb" ]  || die "缺 boe DTB（先跑 build-kernel.sh）"
-[ -f "$INITRAMFS" ]                     || die "缺 $INITRAMFS（先跑 build-rootfs.sh）"
-[ -f "$REPOS_TREE/fedora.repo" ]        || die "缺 $REPOS_TREE/fedora.repo（先跑 build-rootfs.sh 生成 USTC 换源产物）"
+[ -f "$KERNEL_OUT/Image" ]              || die "缺 output/kernel/Image（先跑 scripts/build-kernel.sh）"
+[ -f "$KERNEL_OUT/modules.tar.zst" ]    || die "缺 output/kernel/modules.tar.zst（先跑 scripts/build-kernel.sh）"
+[ -f "$KERNEL_OUT/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb" ] || die "缺 csot DTB（先跑 scripts/build-kernel.sh）"
+[ -f "$KERNEL_OUT/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb" ]  || die "缺 boe DTB（先跑 scripts/build-kernel.sh）"
+[ -f "$INITRAMFS" ]                     || die "缺 $INITRAMFS（先跑 scripts/build-rootfs.sh）"
+[ -f "$REPOS_TREE/fedora.repo" ]        || die "缺 $REPOS_TREE/fedora.repo（先跑 scripts/build-rootfs.sh 生成 USTC 换源产物）"
 [ -f "$REPOS_TREE/fedora-updates.repo" ] || die "缺 $REPOS_TREE/fedora-updates.repo（同上）"
 
 # ---- 组装 ----

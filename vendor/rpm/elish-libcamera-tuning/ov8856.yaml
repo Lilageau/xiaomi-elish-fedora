@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: CC0-1.0
+# Xiaomi Mi Pad 5 Pro (xiaomi-elish) front OV8856 Simple/SoftISP tuning profile.
+# Sets the OmniVision 10-bit 64-LSB hardware black-level pedestal scaled to
+# libcamera's 16-bit normalized range (64 << 6 = 4096) so SoftISP stops
+# guessing BLC from dark histogram tails (bug.md B-202).  CCM remains disabled
+# until ColorChecker measurements exist for this module.
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Adjust:
+  - Agc:
+...

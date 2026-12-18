@@ -1,10 +1,10 @@
 # mkinitcpio preset for the out-of-tree elish kernel.
 #
 # The kernel package (packages/local/linux-elish) installs the EFI-stub image as
-# /usr/lib/modules/<krel>/vmlinuz; build-rootfs.sh copies it to
+# /usr/lib/modules/<krel>/vmlinuz; scripts/build-rootfs.sh copies it to
 # /boot/vmlinuz-linux-elish before running `mkinitcpio -p linux-elish`, which is
 # the path mkinitcpio reads the kernel release from. The preset itself is owned
-# by configs/rootfs (not by the package), so a package upgrade can never
+# by vendor/rootfs (not by the package), so a package upgrade can never
 # overwrite the elish-specific HOOKS/COMPRESSION in
 # /etc/mkinitcpio.conf.d/elish.conf.
 ALL_kver="/boot/vmlinuz-linux-elish"

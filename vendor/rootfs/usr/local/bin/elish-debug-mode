@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# elish-debug-mode — arm or inspect elish Debug Mode consoles and hang detectors.
+#
+# Triggered automatically by elish-debug.service only when booted from the
+# systemd-boot debug entry (elish.debug=1). Standard daily boots never run this
+# script.
+#
+# Provides over one Type-C cable:
+#   * acm.GS0  -> host /dev/ttyACM0: live kernel printk console (console=ttyGS0)
+#   * acm.GS1  -> host /dev/ttyACM1: independent serial-getty shell
+#   * ecm.usb0 -> usb0 (10.11.12.2/24): USB Ethernet + wired netconsole UDP:6666
+# Plus optional Wi-Fi netconsole when ELISH_DEBUG_WIFI_IP is set in
+# /etc/elish-debug.conf on the device.
+set -uo pipefail
+
+CONF="${ELISH_DEBUG_CONF:-/etc/elish-debug.conf}"
+GADGET_ROOT="/sys/kernel/config/usb_gadget"
+GADGET="$GADGET_ROOT/elish-debug"
+NETCON_ROOT="/sys/kernel/config/netconsole"
+
+# Defaults (overridable via /etc/elish-debug.conf)
+ELISH_DEBUG_HUNG_TASK_SECS=20
+ELISH_DEBUG_HUNG_TASK_PANIC=0
+ELISH_DEBUG_PANIC_ON_OOPS=0
+ELISH_DEBUG_USB_GADGET=1
+ELISH_DEBUG_USB_LOCAL_IP=10.11.12.2
+ELISH_DEBUG_USB_REMOTE_IP=10.11.12.1
+ELISH_DEBUG_USB_PORT=6666
+ELISH_DEBUG_USB_NETCONSOLE=1
+ELISH_DEBUG_WIFI_DEV=wlp1s0
+ELISH_DEBUG_WIFI_IP=""
+ELISH_DEBUG_WIFI_PORT=6666
+ELISH_DEBUG_WIFI_MAC=""
+
+if [ -r "$CONF" ]; then
+  # shellcheck source=/dev/null
+  . "$CONF"
+fi
+
+log() {
+  printf 'elish-debug: %s\n' "$*" >&2
+  if [ -w /dev/kmsg ]; then
+    printf '<6>elish-debug: %s\n' "$*" > /dev/kmsg 2>/dev/null || true
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+usage: elish-debug-mode [start|stop|status|--help]
+
+  start   arm kernel hang/lockup sysctls, USB composite gadget (ACM+ECM),
+          serial-getty@ttyGS1 and configfs netconsole targets
+  stop    disable netconsole targets, stop serial-getty@ttyGS1 and unbind gadget
+  status  print active cmdline, detectors, USB gadget, ttyGS* and netconsole state
+  --help  show this text
+
+Configuration overrides are read from /etc/elish-debug.conf (or ELISH_DEBUG_CONF).
+EOF
+}
+
+write_sysctl() { # $1=/proc/sys/... $2=value
+  local path=$1 val=$2
+  if [ -w "$path" ]; then
+    printf '%s\n' "$val" > "$path" 2>/dev/null || log "warn: failed to set $path=$val"
+  fi
+}
+
+ensure_configfs() {
+  mkdir -p /sys/kernel/config 2>/dev/null || true
+  if ! mountpoint -q /sys/kernel/config 2>/dev/null; then
+    mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+  fi
+}
+
+arm_sysctls() {
+  write_sysctl /proc/sys/kernel/printk "8 8 1 8"
+  write_sysctl /proc/sys/kernel/sysrq "1"
+  write_sysctl /proc/sys/kernel/hung_task_timeout_secs "$ELISH_DEBUG_HUNG_TASK_SECS"
+  write_sysctl /proc/sys/kernel/hung_task_warnings "-1"
+  write_sysctl /proc/sys/kernel/hung_task_all_cpu_backtrace "1"
+  write_sysctl /proc/sys/kernel/hung_task_panic "$ELISH_DEBUG_HUNG_TASK_PANIC"
+  write_sysctl /proc/sys/kernel/softlockup_all_cpu_backtrace "1"
+  write_sysctl /proc/sys/kernel/panic_sys_info "all_bt,blocked_tasks"
+  if [ "${ELISH_DEBUG_PANIC_ON_OOPS:-0}" = "1" ]; then
+    write_sysctl /proc/sys/kernel/panic_on_oops "1"
+    write_sysctl /proc/sys/kernel/panic "10"
+  fi
+  log "detectors armed (hung_task=${ELISH_DEBUG_HUNG_TASK_SECS}s panic=${ELISH_DEBUG_HUNG_TASK_PANIC})"
+}
+
+setup_usb_gadget() {
+  [ "${ELISH_DEBUG_USB_GADGET:-1}" = "1" ] || return 0
+
+  modprobe libcomposite 2>/dev/null || true
+  modprobe u_serial 2>/dev/null || true
+  modprobe usb_f_acm 2>/dev/null || true
+  modprobe u_ether 2>/dev/null || true
+  modprobe usb_f_ecm 2>/dev/null || true
+  ensure_configfs
+
+  if [ ! -d "$GADGET_ROOT" ]; then
+    log "warn: $GADGET_ROOT unavailable; skipping USB gadget"
+    return 0
+  fi
+
+  local udc
+  udc="$(ls /sys/class/udc 2>/dev/null | head -n1)"
+  if [ -z "$udc" ]; then
+    log "warn: no UDC under /sys/class/udc; skipping USB gadget"
+    return 0
+  fi
+
+  # Unbind any stale gadget holding this UDC before binding elish-debug.
+  local g bound
+  for g in "$GADGET_ROOT"/*; do
+    [ -d "$g" ] || continue
+    [ "$g" = "$GADGET" ] && continue
+    bound="$(cat "$g/UDC" 2>/dev/null || true)"
+    if [ "$bound" = "$udc" ]; then
+      printf '\n' > "$g/UDC" 2>/dev/null || true
+    fi
+  done
+
+  if [ -d "$GADGET" ] && [ "$(cat "$GADGET/UDC" 2>/dev/null || true)" = "$udc" ]; then
+    log "USB gadget already bound to $udc"
+  else
+    mkdir -p "$GADGET" || { log "warn: cannot create $GADGET"; return 0; }
+    printf '0x1d6b\n' > "$GADGET/idVendor"
+    printf '0x0104\n' > "$GADGET/idProduct"
+    printf '0x0100\n' > "$GADGET/bcdDevice"
+    printf '0x0200\n' > "$GADGET/bcdUSB"
+    # IAD class/subclass/protocol required for multi-function CDC ACM + ECM.
+    printf '0xef\n' > "$GADGET/bDeviceClass"
+    printf '0x02\n' > "$GADGET/bDeviceSubClass"
+    printf '0x01\n' > "$GADGET/bDeviceProtocol"
+
+    mkdir -p "$GADGET/strings/0x409"
+    printf 'elish-debug\n' > "$GADGET/strings/0x409/serialnumber"
+    printf 'xiaomi-elish\n' > "$GADGET/strings/0x409/manufacturer"
+    printf 'elish Debug Composite (ACM+ECM)\n' > "$GADGET/strings/0x409/product"
+
+    mkdir -p "$GADGET/configs/c.1/strings/0x409"
+    printf 'ACM Console + ACM Shell + ECM\n' > "$GADGET/configs/c.1/strings/0x409/configuration"
+    printf '250\n' > "$GADGET/configs/c.1/MaxPower"
+
+    mkdir -p "$GADGET/functions/acm.GS0"
+    if [ -w "$GADGET/functions/acm.GS0/console" ]; then
+      printf '1\n' > "$GADGET/functions/acm.GS0/console" 2>/dev/null || true
+    fi
+    mkdir -p "$GADGET/functions/acm.GS1"
+    mkdir -p "$GADGET/functions/ecm.usb0"
+    printf '02:e1:15:00:00:01\n' > "$GADGET/functions/ecm.usb0/host_addr" 2>/dev/null || true
+    printf '02:e1:15:00:00:02\n' > "$GADGET/functions/ecm.usb0/dev_addr" 2>/dev/null || true
+
+    ln -sfn "$GADGET/functions/acm.GS0" "$GADGET/configs/c.1/acm.GS0"
+    ln -sfn "$GADGET/functions/acm.GS1" "$GADGET/configs/c.1/acm.GS1"
+    ln -sfn "$GADGET/functions/ecm.usb0" "$GADGET/configs/c.1/ecm.usb0"
+
+    if printf '%s\n' "$udc" > "$GADGET/UDC" 2>/dev/null; then
+      log "USB composite gadget bound to $udc (ttyGS0 console, ttyGS1 shell, usb0)"
+    else
+      log "warn: failed to bind USB gadget to $udc"
+      return 0
+    fi
+  fi
+
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ -e /sys/class/net/usb0 ] && break
+    sleep 0.2
+  done
+  if [ -e /sys/class/net/usb0 ]; then
+    if command -v nmcli >/dev/null 2>&1; then
+      nmcli device set usb0 managed no >/dev/null 2>&1 || true
+    fi
+    ip link set usb0 up 2>/dev/null || true
+    ip addr replace "${ELISH_DEBUG_USB_LOCAL_IP}/24" dev usb0 2>/dev/null || true
+  fi
+
+  if [ -e /dev/ttyGS1 ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl start --no-block serial-getty@ttyGS1.service >/dev/null 2>&1 || true
+  fi
+}
+
+enable_netconsole_target() {
+  local name=$1 dev=$2 local_ip=$3 remote_ip=$4 remote_port=$5 remote_mac=$6
+  local dir="$NETCON_ROOT/$name"
+
+  [ -d "$NETCON_ROOT" ] || return 1
+  if [ -d "$dir" ]; then
+    printf '0\n' > "$dir/enabled" 2>/dev/null || true
+  else
+    mkdir -p "$dir" || return 1
+  fi
+  printf '%s\n' "$dev" > "$dir/dev_name" || return 1
+  printf '%s\n' "$local_ip" > "$dir/local_ip" || return 1
+  printf '6665\n' > "$dir/local_port" || return 1
+  printf '%s\n' "$remote_ip" > "$dir/remote_ip" || return 1
+  printf '%s\n' "$remote_port" > "$dir/remote_port" || return 1
+  printf '%s\n' "$remote_mac" > "$dir/remote_mac" || return 1
+  if [ -w "$dir/extended" ]; then
+    printf '1\n' > "$dir/extended" 2>/dev/null || true
+  fi
+  printf '1\n' > "$dir/enabled" || return 1
+  log "netconsole[$name] active ($dev $local_ip -> $remote_ip:$remote_port mac=$remote_mac)"
+}
+
+setup_netconsole() {
+  modprobe netconsole 2>/dev/null || {
+    log "warn: netconsole module unavailable"
+    return 0
+  }
+  ensure_configfs
+  if [ ! -d "$NETCON_ROOT" ]; then
+    log "warn: $NETCON_ROOT unavailable (CONFIG_NETCONSOLE_DYNAMIC missing?)"
+    return 0
+  fi
+
+  if [ "${ELISH_DEBUG_USB_NETCONSOLE:-1}" = "1" ] && [ -e /sys/class/net/usb0 ]; then
+    enable_netconsole_target usb0 usb0 \
+      "$ELISH_DEBUG_USB_LOCAL_IP" "$ELISH_DEBUG_USB_REMOTE_IP" \
+      "$ELISH_DEBUG_USB_PORT" "ff:ff:ff:ff:ff:ff" \
+      || log "warn: failed to arm usb0 netconsole"
+  fi
+
+  if [ -n "${ELISH_DEBUG_WIFI_IP:-}" ]; then
+    local dev="${ELISH_DEBUG_WIFI_DEV:-wlp1s0}"
+    local local_ip="" mac="${ELISH_DEBUG_WIFI_MAC:-}" hop="" i
+    for i in $(seq 1 30); do
+      local_ip="$(ip -4 -o addr show dev "$dev" scope global 2>/dev/null | awk 'NR==1 {split($4,a,"/"); print a[1]}')"
+      [ -n "$local_ip" ] && break
+      sleep 0.5
+    done
+    if [ -z "$local_ip" ]; then
+      log "warn: $dev has no IPv4 address; skipping Wi-Fi netconsole"
+      return 0
+    fi
+    if [ -z "$mac" ]; then
+      hop="$(ip -4 route get "$ELISH_DEBUG_WIFI_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')"
+      [ -z "$hop" ] && hop="$ELISH_DEBUG_WIFI_IP"
+      ping -c 1 -W 1 "$hop" >/dev/null 2>&1 || true
+      mac="$(ip neigh show "$hop" dev "$dev" 2>/dev/null | awk '/lladdr/ {for(i=1;i<=NF;i++) if($i=="lladdr"){print $(i+1); exit}}')"
+      [ -z "$mac" ] && mac="ff:ff:ff:ff:ff:ff"
+    fi
+    enable_netconsole_target wifi "$dev" \
+      "$local_ip" "$ELISH_DEBUG_WIFI_IP" "$ELISH_DEBUG_WIFI_PORT" "$mac" \
+      || log "warn: failed to arm $dev netconsole"
+  fi
+}
+
+do_stop() {
+  local d
+  for d in "$NETCON_ROOT/usb0" "$NETCON_ROOT/wifi"; do
+    if [ -d "$d" ]; then
+      printf '0\n' > "$d/enabled" 2>/dev/null || true
+      rmdir "$d" 2>/dev/null || true
+    fi
+  done
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl stop serial-getty@ttyGS1.service >/dev/null 2>&1 || true
+  fi
+  if [ -d "$GADGET" ]; then
+    printf '\n' > "$GADGET/UDC" 2>/dev/null || true
+    rm -f "$GADGET/configs/c.1/acm.GS0" "$GADGET/configs/c.1/acm.GS1" "$GADGET/configs/c.1/ecm.usb0" 2>/dev/null || true
+    rmdir "$GADGET/configs/c.1/strings/0x409" "$GADGET/configs/c.1" \
+          "$GADGET/functions/acm.GS0" "$GADGET/functions/acm.GS1" "$GADGET/functions/ecm.usb0" \
+          "$GADGET/strings/0x409" "$GADGET" 2>/dev/null || true
+  fi
+  log "stopped"
+}
+
+do_status() {
+  printf 'cmdline: %s\n' "$(cat /proc/cmdline 2>/dev/null || true)"
+  printf 'consoles:\n'
+  cat /proc/consoles 2>/dev/null || true
+  printf 'detectors:\n'
+  for p in \
+    /proc/sys/kernel/hung_task_timeout_secs \
+    /proc/sys/kernel/hung_task_all_cpu_backtrace \
+    /proc/sys/kernel/hung_task_panic \
+    /proc/sys/kernel/softlockup_all_cpu_backtrace \
+    /proc/sys/kernel/watchdog \
+    /proc/sys/kernel/sysrq \
+    /sys/module/workqueue/parameters/watchdog_thresh; do
+    [ -r "$p" ] && printf '  %s = %s\n' "$p" "$(cat "$p" 2>/dev/null)"
+  done
+  printf 'usb_gadget:\n'
+  if [ -d "$GADGET" ]; then
+    printf '  UDC = %s\n' "$(cat "$GADGET/UDC" 2>/dev/null || true)"
+    [ -r "$GADGET/functions/acm.GS0/console" ] && \
+      printf '  acm.GS0 console = %s\n' "$(cat "$GADGET/functions/acm.GS0/console" 2>/dev/null || true)"
+  else
+    printf '  inactive\n'
+  fi
+  printf 'ttyGS:\n'
+  ls -la /dev/ttyGS* 2>/dev/null || printf '  none\n'
+  printf 'netconsole:\n'
+  local found=0 d
+  for d in "$NETCON_ROOT"/*; do
+    [ -d "$d" ] || continue
+    found=1
+    printf '  %s: enabled=%s dev=%s %s -> %s:%s (%s)\n' \
+      "$(basename "$d")" \
+      "$(cat "$d/enabled" 2>/dev/null || true)" \
+      "$(cat "$d/dev_name" 2>/dev/null || true)" \
+      "$(cat "$d/local_ip" 2>/dev/null || true)" \
+      "$(cat "$d/remote_ip" 2>/dev/null || true)" \
+      "$(cat "$d/remote_port" 2>/dev/null || true)" \
+      "$(cat "$d/remote_mac" 2>/dev/null || true)"
+  done
+  [ "$found" -eq 1 ] || printf '  none\n'
+}
+
+case "${1:-status}" in
+  start)
+    arm_sysctls
+    setup_usb_gadget
+    setup_netconsole
+    ;;
+  stop)
+    do_stop
+    ;;
+  status)
+    do_status
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
