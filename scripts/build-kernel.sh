@@ -18,6 +18,10 @@ trap 'rc=$?; echo "[build-kernel-fedora] FAILED stage=${STAGE} rc=${rc}" >&2' ER
 
 # 可选：原项目路径。仅用于复用其已预热的下载缓存（内核源码 tarball），
 # 加速重复构建；不设置时本项目独立下载，无任何硬编码依赖。
+#
+# 缓存自愈：源码树带补丁集签名标记（.fedora-ready）。仅当标记与当前补丁集
+# 一致且关键落点断言通过时才复用；否则自动从已校验 tarball 重新解压并重打
+# 全部补丁，避免上次构建失败遗留的脏缓存导致后续构建永久卡死。
 REPO_DIR="${REPO_DIR:-}"
 FEDORA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -42,6 +46,8 @@ LOG_FILE="$BUILD_DIR/build.log"
 JOBS="${JOBS:-4}"
 ARCH=arm64
 TARBALL="$DL_DIR/$KERNEL_SRC_NAME.tar.gz"
+PATCH_SIG=""                          # 由 init_patch_sig 计算：当前补丁集内容签名
+READY_MARKER=".fedora-ready"          # 源码树"已完整打补丁且校验通过"的标记文件
 
 log()  { printf '[build-kernel-fedora] %s\n' "$*"; }
 die()  { printf '[build-kernel-fedora] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -57,47 +63,63 @@ prepare_tools() {
 
 verify_tarball() { [ -f "$1" ] && [ "$(sha512sum "$1" | cut -d' ' -f1)" = "$KERNEL_SHA512" ]; }
 
+# 当前补丁集签名：任一补丁内容/数量变化都会改变签名，用作源码树缓存有效性判据。
+# 这样新增/修改补丁后不会误复用"已打过旧补丁集"的源码树。
+init_patch_sig() {
+  stage patch-sig
+  local files=("$PATCH_DIR"/*.patch)
+  [ "${#files[@]}" -gt 0 ] || die "no patches found in $PATCH_DIR"
+  PATCH_SIG="$(cat "${files[@]}" | sha256sum | cut -d' ' -f1)"
+  log "patches=${#files[@]} signature=${PATCH_SIG:0:16}"
+}
+
 fetch_source() {
   stage fetch
   mkdir -p "$DL_DIR"
-  if [ -f "$SRC_DIR/Makefile" ]; then log "source cached: $SRC_DIR"; return 0; fi
-  if ! verify_tarball "$TARBALL"; then
-    # 优先复用原项目缓存（若设置了 REPO_DIR 且 tarball 完整），否则独立下载。
-    local shared="$REPO_DIR/.build/dl/$KERNEL_SRC_NAME.tar.gz"
-    if [ -n "$REPO_DIR" ] && verify_tarball "$shared"; then
-      log "复用原项目内核源码缓存: $shared"
-      cp -f "$shared" "$TARBALL"
-    else
-      log "download $SRC_URL"
-      curl -fL --retry 3 --retry-delay 5 -C - -o "$TARBALL" "$SRC_URL" || die "download failed"
-      verify_tarball "$TARBALL" || die "sha512 mismatch for $TARBALL"
-    fi
+  if verify_tarball "$TARBALL"; then log "tarball cached: $TARBALL"; return 0; fi
+  # 优先复用原项目缓存（若设置了 REPO_DIR 且 tarball 完整），否则独立下载。
+  local shared="$REPO_DIR/.build/dl/$KERNEL_SRC_NAME.tar.gz"
+  if [ -n "$REPO_DIR" ] && verify_tarball "$shared"; then
+    log "复用原项目内核源码缓存: $shared"
+    cp -f "$shared" "$TARBALL"
+  else
+    log "download $SRC_URL"
+    curl -fL --retry 3 --retry-delay 5 -C - -o "$TARBALL" "$SRC_URL" || die "download failed"
+    verify_tarball "$TARBALL" || die "sha512 mismatch for $TARBALL"
   fi
   log "tarball ok: $(stat -c%s "$TARBALL") bytes"
 }
 
+# 源码树缓存有效性 = 标记存在 && 标记签名 == 当前补丁集签名 && 关键落点断言通过。
+# 三者缺一即判定为脏缓存（如上次构建中途失败留下的半打补丁状态），强制重建。
+source_ready() {
+  [ -f "$SRC_DIR/Makefile" ] || return 1
+  [ -f "$SRC_DIR/$READY_MARKER" ] || return 1
+  [ "$(cat "$SRC_DIR/$READY_MARKER" 2>/dev/null)" = "$PATCH_SIG" ] || return 1
+  verify_patch_assertions "$SRC_DIR" || return 1
+  return 0
+}
+
 extract_source() {
   stage extract
-  if [ -f "$SRC_DIR/Makefile" ]; then log "source cached: $SRC_DIR"; return 0; fi
+  if source_ready; then log "source cached: $SRC_DIR (sig ok)"; return 0; fi
+  if [ -f "$SRC_DIR/Makefile" ]; then
+    log "source cache invalid (signature mismatch or marker missing) — re-extracting clean tree"
+  fi
+  rm -rf "$SRC_DIR"
   mkdir -p "$(dirname "$SRC_DIR")"
   tar -xzf "$TARBALL" -C "$(dirname "$SRC_DIR")" --no-same-owner || die "extract failed"
   [ -f "$SRC_DIR/Makefile" ] || die "unexpected archive layout under $(dirname "$SRC_DIR")"
 }
 
-apply_patches() {
-  stage patches
-  local files=("$PATCH_DIR"/*.patch) p applied=0 skipped=0
-  for p in "${files[@]}"; do
-    if patch -p1 -d "$SRC_DIR" --forward --dry-run --reverse --fuzz=0 --silent <"$p" >/dev/null 2>&1; then
-      skipped=$((skipped+1)); continue
-    fi
-    log "apply: $(basename "$p")"
-    patch -p1 -d "$SRC_DIR" --forward --batch --fuzz=0 --silent <"$p" || die "patch failed: $p"
-    applied=$((applied+1))
-  done
-  log "patches: applied=$applied already-present=$skipped"
-  # 音频补丁关键验证：TERTIARY_TDM_RX_0 必须有且仅有一个 codec loop，
-  # 且包含 RX-slot channel map 与 CS35L41 component sysclk，否则扬声器静音。
+# 关键落点断言抽成可复用函数：既在打补丁后校验，也用于缓存命中前的复核，
+# 保证"标记 ready"的源码树一定是通过断言的干净树。
+verify_patch_assertions() {
+  local src="$1"
+  # TERTIARY_TDM_RX_0 必须有且仅有一个 codec loop，且包含 RX-slot channel map
+  # 与 CS35L41 component sysclk，否则扬声器静音。
+  # 断言失败只返回非零（不 die），以便调用方（source_ready / apply_patches_inner）
+  # 据此触发缓存重建与重试，而不是让整个构建直接退出。
   awk '
     /case TERTIARY_TDM_RX_0:/ { inside = 1; next }
     inside && /^\tcase [A-Z]/ { inside = 0 }
@@ -105,9 +127,53 @@ apply_patches() {
     inside && /snd_soc_dai_set_channel_map\(codec_dai/ { cmap = 1 }
     inside && /snd_soc_component_set_sysclk\(codec_dai->component/ { clk = 1 }
     END { exit((loops == 1 && cmap && clk) ? 0 : 1) }
-  ' "$SRC_DIR/sound/soc/qcom/sm8250.c" || die "TERTIARY_TDM_RX_0 校验失败（音频补丁错位或缺失）"
-  grep -q '^static int right_slot = 2;$' "$SRC_DIR/sound/soc/qcom/sm8250.c" || die "right_slot 默认值不是 2"
+  ' "$src/sound/soc/qcom/sm8250.c" || { log "WARN: TERTIARY_TDM_RX_0 断言失败（音频补丁错位或缺失）"; return 1; }
+  grep -q '^static int right_slot = 2;$' "$src/sound/soc/qcom/sm8250.c" || { log "WARN: right_slot 默认值不是 2"; return 1; }
+  return 0
+}
+
+# 将"从干净树打补丁到通过断言"封装成单一动作，失败即整体回退，
+# 由调用方决定重建源码树后重试，绝不留下半应用状态。
+apply_patches_inner() {
+  local files=("$PATCH_DIR"/*.patch) p applied=0 skipped=0
+  for p in "${files[@]}"; do
+    if patch -p1 -d "$SRC_DIR" --forward --dry-run --reverse --fuzz=0 --silent <"$p" >/dev/null 2>&1; then
+      skipped=$((skipped+1)); continue
+    fi
+    log "apply: $(basename "$p")"
+    patch -p1 -d "$SRC_DIR" --forward --batch --fuzz=0 --silent <"$p" || return 1
+    applied=$((applied+1))
+  done
+  log "patches: applied=$applied already-present=$skipped"
+  verify_patch_assertions "$SRC_DIR" || return 1
   log "audio patch placement verified (right_slot=2)"
+}
+
+apply_patches() {
+  stage patches
+  # 缓存命中（签名一致 + 断言通过）直接跳过，只有就绪树才会被打上标记。
+  if source_ready; then
+    log "patches already applied and verified (cache hit)"
+    return 0
+  fi
+  # 最多两次尝试：首次在当前树上打；若因脏状态失败，则从干净树重建后重试一次。
+  local attempt
+  for attempt in 1 2; do
+    if apply_patches_inner; then
+      # 只有全部补丁应用成功且断言通过，才写入就绪标记。
+      printf '%s\n' "$PATCH_SIG" > "$SRC_DIR/$READY_MARKER"
+      log "source tree marked ready (sig=${PATCH_SIG:0:16})"
+      return 0
+    fi
+    if [ "$attempt" -eq 1 ]; then
+      log "patch apply failed on attempt 1 — source cache likely dirty, rebuilding clean tree and retrying"
+      rm -rf "$SRC_DIR"
+      mkdir -p "$(dirname "$SRC_DIR")"
+      tar -xzf "$TARBALL" -C "$(dirname "$SRC_DIR")" --no-same-owner || die "re-extract failed"
+      [ -f "$SRC_DIR/Makefile" ] || die "unexpected archive layout after re-extract"
+    fi
+  done
+  die "patch apply failed on clean tree (attempt 2) — patches may not match this kernel source"
 }
 
 configure() {
@@ -176,6 +242,7 @@ collect() {
 
 main() {
   prepare_tools
+  init_patch_sig
   fetch_source
   extract_source
   apply_patches
