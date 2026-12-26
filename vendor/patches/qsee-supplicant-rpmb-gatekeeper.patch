@@ -1,0 +1,847 @@
+diff --git a/Makefile b/Makefile
+index ba1ada5..c794287 100644
+--- a/Makefile
++++ b/Makefile
+@@ -3,7 +3,7 @@ CPPFLAGS += -D_GNU_SOURCE -Iinclude
+ CFLAGS ?= -O2 -g
+ CFLAGS += -std=c11 -Wall -Wextra -Werror
+ 
+-COMMON = src/path.c src/services.c src/handle_db.c src/fs.c src/gpfs.c
++COMMON = src/path.c src/services.c src/handle_db.c src/fs.c src/gpfs.c src/rpmb.c
+ NOTIFY = src/notify.c
+ APP_ACQUIRE = src/app_acquire.c
+ THREAD_LIBS = -pthread
+diff --git a/include/qsee_rpmb.h b/include/qsee_rpmb.h
+new file mode 100644
+index 0000000..b949de7
+--- /dev/null
++++ b/include/qsee_rpmb.h
+@@ -0,0 +1,115 @@
++// SPDX-License-Identifier: BSD-3-Clause-Clear
++//
++// Legacy QSEECOM RPMB listener protocol definitions, adapted from
++// qualcomm/minkipc listeners/librpmbservice.
++#pragma once
++
++#include <stdint.h>
++
++#define QS_RPMB_SECTOR_SIZE 256u
++#define QS_RPMB_BLOCK_SIZE 512u
++
++#define QS_RPMB_LISTENER_VERSION_1 1u
++#define QS_RPMB_LISTENER_VERSION_2 2u
++#define QS_RPMB_PARTITION_VERSION_1 0x100u
++#define QS_RPMB_PARTITION_VERSION_2 0x200u
++
++enum qs_rpmb_command {
++	QS_RPMB_CMD_INIT = 0x101,
++	QS_RPMB_CMD_READ = 0x102,
++	QS_RPMB_CMD_WRITE = 0x103,
++	QS_RPMB_CMD_PARTITION = 0x104,
++};
++
++enum qs_rpmb_device_type {
++	QS_RPMB_DEV_EMMC_USER = 0,
++	QS_RPMB_DEV_EMMC_BOOT1,
++	QS_RPMB_DEV_EMMC_BOOT0,
++	QS_RPMB_DEV_EMMC_RPMB,
++	QS_RPMB_DEV_EMMC_GPP1,
++	QS_RPMB_DEV_EMMC_GPP2,
++	QS_RPMB_DEV_EMMC_GPP3,
++	QS_RPMB_DEV_EMMC_GPP4,
++	QS_RPMB_DEV_EMMC_ALL,
++	QS_RPMB_DEV_UFS_RPMB,
++	QS_RPMB_DEV_UFS_ALL,
++	QS_RPMB_DEV_NO_DEVICE = 0x7fffffff,
++};
++
++enum qs_rpmb_result {
++	QS_RPMB_RESULT_OK = 0x00,
++	QS_RPMB_RESULT_GENERAL_FAILURE = 0x01,
++	QS_RPMB_RESULT_AUTH_FAILURE = 0x02,
++	QS_RPMB_RESULT_COUNTER_FAILURE = 0x03,
++	QS_RPMB_RESULT_ADDRESS_FAILURE = 0x04,
++	QS_RPMB_RESULT_WRITE_FAILURE = 0x05,
++	QS_RPMB_RESULT_READ_FAILURE = 0x06,
++	QS_RPMB_RESULT_KEY_NOT_PROG = 0x07,
++	QS_RPMB_RESULT_MAXED_WR_COUNTER = 0x80,
++};
++
++struct qs_rpmb_frame {
++	uint8_t stuff_bytes[196];
++	uint8_t key_mac[32];
++	uint8_t data[QS_RPMB_SECTOR_SIZE];
++	uint8_t nonce[16];
++	uint8_t write_counter[4];
++	uint8_t address[2];
++	uint8_t block_count[2];
++	uint8_t result[2];
++	uint8_t request_response[2];
++} __attribute__((packed));
++
++struct qs_rpmb_init_request {
++	uint32_t command;
++	uint32_t version;
++} __attribute__((packed));
++
++struct qs_rpmb_init_response {
++	uint32_t command;
++	uint32_t version;
++	int32_t status;
++	uint32_t num_sectors;
++	uint32_t rel_wr_count;
++} __attribute__((packed));
++
++struct qs_rpmb_init_response_v2 {
++	struct qs_rpmb_init_response base;
++	uint32_t dev_type;
++	uint32_t reserved[4];
++} __attribute__((packed));
++
++struct qs_rpmb_rw_request {
++	uint32_t command;
++	uint32_t num_sectors;
++	uint32_t req_buff_len;
++	uint32_t req_buff_offset;
++	uint32_t version;
++	uint32_t rel_wr_count;
++} __attribute__((packed));
++
++struct qs_rpmb_rw_response {
++	uint32_t command;
++	int32_t status;
++	uint32_t res_buff_len;
++	uint32_t res_buff_offset;
++	uint32_t version;
++} __attribute__((packed));
++
++struct qs_rpmb_partition_request {
++	uint32_t command;
++	uint32_t version;
++	uint32_t dev_id;
++} __attribute__((packed));
++
++struct qs_rpmb_partition_response {
++	uint32_t command;
++	uint32_t status;
++	uint32_t num_partitions;
++	uint32_t rsp_buff_offset;
++} __attribute__((packed));
++
++_Static_assert(sizeof(struct qs_rpmb_frame) == QS_RPMB_BLOCK_SIZE,
++	       "RPMB frame size");
++_Static_assert(sizeof(struct qs_rpmb_rw_response) == 20,
++	       "RPMB read/write response size");
+diff --git a/include/qsee_supplicant.h b/include/qsee_supplicant.h
+index bf66f9e..4885df0 100644
+--- a/include/qsee_supplicant.h
++++ b/include/qsee_supplicant.h
+@@ -8,8 +8,10 @@
+ 
+ #define QS_FS_SERVICE_ID 10u
+ #define QS_GPFS_SERVICE_ID 0x7000u
++#define QS_RPMB_SERVICE_ID 0x2000u
+ #define QS_FS_BUFFER_SIZE (20u * 1024u)
+ #define QS_GPFS_BUFFER_SIZE (504u * 1024u)
++#define QS_RPMB_BUFFER_SIZE (25u * 1024u)
+ 
+ struct qs_store {
+ 	int root_fd;
+@@ -37,6 +39,7 @@ int qs_open_parent(struct qs_store *store, const char *path, bool create,
+ int qs_fs_dispatch(struct qs_store *store, void *buffer, size_t size);
+ void qs_fs_reset(void);
+ int qs_gpfs_dispatch(struct qs_store *store, void *buffer, size_t size);
++int qs_rpmb_dispatch(struct qs_store *store, void *buffer, size_t size);
+ 
+ extern const struct qs_service qs_builtin_services[];
+ extern const size_t qs_builtin_service_count;
+diff --git a/packaging/qsee-supplicant.service b/packaging/qsee-supplicant.service
+index bb9299a..b7b1924 100644
+--- a/packaging/qsee-supplicant.service
++++ b/packaging/qsee-supplicant.service
+@@ -12,8 +12,8 @@ StateDirectoryMode=0700
+ ExecStart=/usr/sbin/qsee-supplicant --state-dir /var/lib/qsee-supplicant
+ Restart=on-failure
+ RestartSec=2s
+-AmbientCapabilities=CAP_SYS_ADMIN
+-CapabilityBoundingSet=CAP_SYS_ADMIN
++AmbientCapabilities=CAP_SYS_ADMIN CAP_SYS_RAWIO
++CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO
+ NoNewPrivileges=yes
+ PrivateDevices=no
+ PrivateTmp=yes
+diff --git a/src/rpmb.c b/src/rpmb.c
+new file mode 100644
+index 0000000..35dd0f0
+--- /dev/null
++++ b/src/rpmb.c
+@@ -0,0 +1,617 @@
++// SPDX-License-Identifier: BSD-3-Clause-Clear
++//
++// QSEECOM RPMB listener service (id 0x2000), relaying authenticated RPMB
++// frames to the UFS RPMB well-known LUN through the BSG interface.
++// Protocol and UFS transport adapted from qualcomm/minkipc librpmbservice.
++#include "qsee_rpmb.h"
++#include "qsee_supplicant.h"
++
++#include <dirent.h>
++#include <endian.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/bsg.h>
++#include <scsi/scsi_bsg_ufs.h>
++#include <scsi/sg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#define UTP_UPIU_QUERY_REQ 0x16u
++#define QUERY_REQ_FUNC_STD_READ 0x01u
++#define QUERY_REQ_OP_READ_DESC 0x01u
++#define QUERY_DESC_IDN_DEVICE 0x00u
++#define QUERY_DESC_IDN_UNIT 0x02u
++#define QUERY_DESC_IDN_GEOMETRY 0x07u
++#define QUERY_DESC_SIZE_DEVICE 0x40u
++#define QUERY_DESC_SIZE_UNIT 0x23u
++#define QUERY_DESC_SIZE_GEOMETRY 0x48u
++#define UPIU_RPMB_LUN 0xC4u
++
++#define SCSI_REQ_SENSE_CDB_LEN 6u
++#define SCSI_REQ_SENSE_ID 0x03u
++#define SCSI_REQ_SENSE_BUF_LEN 18u
++#define SCSI_SEC_CDB_LEN 12u
++#define SCSI_SEC_IN_ID 0xA2u
++#define SCSI_SEC_OUT_ID 0xB5u
++#define SCSI_SEC_PROT 0xECu
++#define SCSI_SEC_UFS_PROT_ID 0x0001u
++#define SCSI_SENSE_BUF_LEN 96u
++#define SCSI_TIMEOUT_MS 30000u
++
++#define DWORD(b3, b2, b1, b0) \
++	htobe32(((uint32_t)(uint8_t)(b3) << 24) | \
++		((uint32_t)(uint8_t)(b2) << 16) | \
++		((uint32_t)(uint8_t)(b1) << 8) | \
++		(uint32_t)(uint8_t)(b0))
++
++enum bsg_direction {
++	BSG_DIR_TO_DEV = 0,
++	BSG_DIR_FROM_DEV,
++};
++
++struct rpmb_info {
++	uint32_t size;
++	uint32_t rel_wr_count;
++	uint32_t dev_type;
++	bool ready;
++};
++
++static struct rpmb_info info;
++static char ufs_bsg_path[128] = "/dev/bsg/ufs-bsg0";
++static char rpmb_bsg_path[128];
++
++static const uint8_t read_result_reg_frame[QS_RPMB_BLOCK_SIZE] = {
++	[510] = 0x00,
++	[511] = 0x05,
++};
++
++static int ufs_bsg_ioctl(int fd, struct ufs_bsg_request *req,
++			 struct ufs_bsg_reply *rsp, void *buf,
++			 uint32_t buf_len, enum bsg_direction dir)
++{
++	struct sg_io_v4 sg = { 0 };
++
++	sg.guard = 'Q';
++	sg.protocol = BSG_PROTOCOL_SCSI;
++	sg.subprotocol = BSG_SUB_PROTOCOL_SCSI_TRANSPORT;
++	sg.request_len = sizeof(*req);
++	sg.request = (uint64_t)(uintptr_t)req;
++	sg.response = (uint64_t)(uintptr_t)rsp;
++	sg.max_response_len = sizeof(*rsp);
++	sg.timeout = SCSI_TIMEOUT_MS;
++	if (dir == BSG_DIR_FROM_DEV) {
++		sg.din_xfer_len = buf_len;
++		sg.din_xferp = (uint64_t)(uintptr_t)buf;
++	} else {
++		sg.dout_xfer_len = buf_len;
++		sg.dout_xferp = (uint64_t)(uintptr_t)buf;
++	}
++
++	if (ioctl(fd, SG_IO, &sg) < 0) {
++		fprintf(stderr, "event=rpmb_error where=ufs_bsg_ioctl errno=%d\n",
++			errno);
++		return -errno;
++	}
++	if (sg.info || rsp->result) {
++		fprintf(stderr,
++			"event=rpmb_error where=ufs_bsg_ioctl info=0x%x result=%d device=0x%x transport=0x%x driver=0x%x\n",
++			sg.info, rsp->result, sg.device_status,
++			sg.transport_status, sg.driver_status);
++		return -EIO;
++	}
++	return 0;
++}
++
++static void compose_query_req(struct ufs_bsg_request *req, uint8_t func,
++			      uint8_t opcode, uint8_t idn, uint8_t index,
++			      uint8_t selector, uint16_t length)
++{
++	struct utp_upiu_header *header = &req->upiu_req.header;
++	struct utp_upiu_query *query = &req->upiu_req.qr;
++
++	req->msgcode = UTP_UPIU_QUERY_REQ;
++	header->dword_0 = DWORD(UTP_UPIU_QUERY_REQ, 0, 0, 0);
++	header->dword_1 = DWORD(0, func, 0, 0);
++	header->dword_2 = DWORD(0, 0, length >> 8, length);
++	query->opcode = opcode;
++	query->idn = idn;
++	query->index = index;
++	query->selector = selector;
++	query->length = htobe16(length);
++}
++
++static int ufs_read_desc(int fd, uint8_t *buf, uint16_t buf_len,
++			 uint8_t idn, uint8_t index)
++{
++	struct ufs_bsg_request req = { 0 };
++	struct ufs_bsg_reply rsp = { 0 };
++
++	compose_query_req(&req, QUERY_REQ_FUNC_STD_READ,
++			  QUERY_REQ_OP_READ_DESC, idn, index, 0, buf_len);
++	return ufs_bsg_ioctl(fd, &req, &rsp, buf, buf_len, BSG_DIR_FROM_DEV);
++}
++
++static int find_ufs_bsg_path(void)
++{
++	static const char *const candidates[] = {
++		"/dev/bsg/ufs-bsg0",
++		"/dev/bsg/ufs-bsg",
++		"/dev/ufs-bsg0",
++		"/dev/ufs-bsg",
++	};
++	size_t i;
++
++	for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
++		if (!access(candidates[i], R_OK | W_OK)) {
++			if (snprintf(ufs_bsg_path, sizeof(ufs_bsg_path), "%s",
++				     candidates[i]) >= (int)sizeof(ufs_bsg_path))
++				return -ENAMETOOLONG;
++			return 0;
++		}
++	}
++	return -ENODEV;
++}
++
++static int find_rpmb_bsg_path(void)
++{
++	DIR *dir;
++	struct dirent *entry;
++	int ret = -ENODEV;
++
++	dir = opendir("/dev/bsg");
++	if (!dir)
++		return -errno;
++	while ((entry = readdir(dir)) != NULL) {
++		size_t len = strlen(entry->d_name);
++
++		if (len > 6 && !strcmp(entry->d_name + len - 6, ":49476")) {
++			if (snprintf(rpmb_bsg_path, sizeof(rpmb_bsg_path),
++				     "/dev/bsg/%s", entry->d_name) >=
++			    (int)sizeof(rpmb_bsg_path)) {
++				ret = -ENAMETOOLONG;
++				break;
++			}
++			ret = 0;
++			break;
++		}
++	}
++	closedir(dir);
++	return ret;
++}
++
++static int read_ufs_rpmb_parameters(void)
++{
++	uint8_t device_data[QUERY_DESC_SIZE_DEVICE] = { 0 };
++	uint8_t geometry_data[QUERY_DESC_SIZE_GEOMETRY] = { 0 };
++	uint8_t unit_data[QUERY_DESC_SIZE_UNIT] = { 0 };
++	uint16_t spec_version;
++	uint32_t num_blocks;
++	int fd, ret;
++
++	fd = open(ufs_bsg_path, O_RDWR | O_CLOEXEC);
++	if (fd < 0) {
++		fprintf(stderr,
++			"event=rpmb_error where=open_ufs_bsg path=%s errno=%d\n",
++			ufs_bsg_path, errno);
++		return -errno;
++	}
++
++	ret = ufs_read_desc(fd, device_data, sizeof(device_data),
++			    QUERY_DESC_IDN_DEVICE, 0);
++	if (ret)
++		goto out;
++	spec_version = ((uint16_t)device_data[16] << 8) | device_data[17];
++
++	ret = ufs_read_desc(fd, geometry_data, sizeof(geometry_data),
++			    QUERY_DESC_IDN_GEOMETRY, 0);
++	if (ret)
++		goto out;
++	info.rel_wr_count = geometry_data[23];
++	if (!info.rel_wr_count)
++		info.rel_wr_count = 1;
++
++	ret = ufs_read_desc(fd, unit_data, sizeof(unit_data),
++			    QUERY_DESC_IDN_UNIT, UPIU_RPMB_LUN);
++	if (ret)
++		goto out;
++
++	if (spec_version < 0x300) {
++		num_blocks = ((uint32_t)unit_data[15] << 24) |
++			     ((uint32_t)unit_data[16] << 16) |
++			     ((uint32_t)unit_data[17] << 8) |
++			     unit_data[18];
++		info.size = num_blocks / 2;
++	} else {
++		info.size = (uint32_t)unit_data[19] * 256u;
++	}
++	info.dev_type = QS_RPMB_DEV_UFS_RPMB;
++	info.ready = true;
++	fprintf(stderr,
++		"event=rpmb_device transport=ufs path=%s sectors=%u rel_wr_count=%u spec=0x%x\n",
++		rpmb_bsg_path, info.size, info.rel_wr_count, spec_version);
++out:
++	close(fd);
++	return ret;
++}
++
++static int scsi_bsg_ioctl(int fd, const uint8_t *cdb, uint32_t cdb_len,
++			  void *buf, uint32_t buf_len, enum bsg_direction dir)
++{
++	struct sg_io_v4 sg = { 0 };
++	uint8_t sense_buf[SCSI_SENSE_BUF_LEN] = { 0 };
++
++	sg.guard = 'Q';
++	sg.protocol = BSG_PROTOCOL_SCSI;
++	sg.subprotocol = BSG_SUB_PROTOCOL_SCSI_CMD;
++	sg.request_len = cdb_len;
++	sg.request = (uint64_t)(uintptr_t)cdb;
++	sg.response = (uint64_t)(uintptr_t)sense_buf;
++	sg.max_response_len = sizeof(sense_buf);
++	sg.timeout = SCSI_TIMEOUT_MS;
++	if (dir == BSG_DIR_FROM_DEV) {
++		sg.din_xfer_len = buf_len;
++		sg.din_xferp = (uint64_t)(uintptr_t)buf;
++	} else {
++		sg.dout_xfer_len = buf_len;
++		sg.dout_xferp = (uint64_t)(uintptr_t)buf;
++	}
++
++	if (ioctl(fd, SG_IO, &sg) < 0) {
++		fprintf(stderr,
++			"event=rpmb_error where=scsi_bsg_ioctl errno=%d\n",
++			errno);
++		return -errno;
++	}
++	if (sg.info) {
++		fprintf(stderr,
++			"event=rpmb_error where=scsi_bsg_ioctl info=0x%x device=0x%x transport=0x%x driver=0x%x sense=0x%x\n",
++			sg.info, sg.device_status, sg.transport_status,
++			sg.driver_status, sense_buf[2] & 0x0f);
++		return -EIO;
++	}
++	return 0;
++}
++
++static void build_security_cdb(uint8_t cdb[SCSI_SEC_CDB_LEN], uint8_t id,
++			       uint32_t length)
++{
++	memset(cdb, 0, SCSI_SEC_CDB_LEN);
++	cdb[0] = id;
++	cdb[1] = SCSI_SEC_PROT;
++	cdb[2] = (SCSI_SEC_UFS_PROT_ID >> 8) & 0xff;
++	cdb[3] = SCSI_SEC_UFS_PROT_ID & 0xff;
++	cdb[6] = (length >> 24) & 0xff;
++	cdb[7] = (length >> 16) & 0xff;
++	cdb[8] = (length >> 8) & 0xff;
++	cdb[9] = length & 0xff;
++}
++
++static int rpmb_open_bsg(void)
++{
++	int fd = open(rpmb_bsg_path, O_RDWR | O_SYNC | O_CLOEXEC);
++
++	if (fd < 0) {
++		fprintf(stderr,
++			"event=rpmb_error where=open_rpmb_bsg path=%s errno=%d\n",
++			rpmb_bsg_path, errno);
++		return -errno;
++	}
++	return fd;
++}
++
++static int rpmb_send_request_sense(void)
++{
++	uint8_t cdb[SCSI_REQ_SENSE_CDB_LEN] = { 0 };
++	uint8_t sense[SCSI_REQ_SENSE_BUF_LEN] = { 0 };
++	int fd, ret;
++
++	cdb[0] = SCSI_REQ_SENSE_ID;
++	cdb[4] = SCSI_REQ_SENSE_BUF_LEN;
++	fd = rpmb_open_bsg();
++	if (fd < 0)
++		return fd;
++	ret = scsi_bsg_ioctl(fd, cdb, sizeof(cdb), sense, sizeof(sense),
++			     BSG_DIR_FROM_DEV);
++	close(fd);
++	return ret;
++}
++
++static int rpmb_ensure_initialized(void)
++{
++	int ret;
++
++	if (info.ready)
++		return 0;
++	memset(&info, 0, sizeof(info));
++	info.dev_type = QS_RPMB_DEV_NO_DEVICE;
++
++	if (find_ufs_bsg_path()) {
++		fprintf(stderr, "event=rpmb_error where=find_ufs_bsg errno=ENODEV\n");
++		return -ENODEV;
++	}
++	if (find_rpmb_bsg_path()) {
++		fprintf(stderr, "event=rpmb_error where=find_rpmb_bsg errno=ENODEV\n");
++		return -ENODEV;
++	}
++	ret = read_ufs_rpmb_parameters();
++	if (ret)
++		return ret;
++	ret = rpmb_send_request_sense();
++	if (ret) {
++		fprintf(stderr, "event=rpmb_error where=request_sense errno=%d\n",
++			-ret);
++		info.ready = false;
++		return ret;
++	}
++	return 0;
++}
++
++static int rpmb_ufs_read(const uint8_t *req_frames, uint32_t blk_cnt,
++			 uint8_t *resp_frames, uint32_t *resp_len)
++{
++	uint8_t out_cdb[SCSI_SEC_CDB_LEN], in_cdb[SCSI_SEC_CDB_LEN];
++	uint32_t remaining = blk_cnt;
++	uint32_t rel = info.rel_wr_count;
++	uint32_t transfers;
++	uint8_t *out = resp_frames;
++	int fd, ret = 0;
++	uint32_t i;
++
++	if (!blk_cnt || blk_cnt > (QS_RPMB_BUFFER_SIZE - 
++				   sizeof(struct qs_rpmb_rw_response)) /
++				  QS_RPMB_BLOCK_SIZE)
++		return -EINVAL;
++	transfers = (blk_cnt + rel - 1) / rel;
++	fprintf(stderr, "event=rpmb_debug where=ufs_read blk_cnt=%u rel=%u transfers=%u\n",
++		blk_cnt, rel, transfers);
++	fd = rpmb_open_bsg();
++	if (fd < 0)
++		return fd;
++
++	for (i = 0; i < transfers; i++) {
++		uint32_t chunk = remaining > rel ? rel : remaining;
++		uint32_t bytes = chunk * QS_RPMB_BLOCK_SIZE;
++
++		build_security_cdb(out_cdb, SCSI_SEC_OUT_ID,
++				   QS_RPMB_BLOCK_SIZE);
++		ret = scsi_bsg_ioctl(fd, out_cdb, sizeof(out_cdb),
++				     (void *)(uintptr_t)(req_frames +
++							 i * QS_RPMB_BLOCK_SIZE),
++				     QS_RPMB_BLOCK_SIZE, BSG_DIR_TO_DEV);
++		if (ret)
++			break;
++		build_security_cdb(in_cdb, SCSI_SEC_IN_ID, bytes);
++		ret = scsi_bsg_ioctl(fd, in_cdb, sizeof(in_cdb), out, bytes,
++				     BSG_DIR_FROM_DEV);
++		if (ret)
++			break;
++		out += bytes;
++		remaining -= chunk;
++	}
++	close(fd);
++	if (!ret)
++		*resp_len = blk_cnt * QS_RPMB_BLOCK_SIZE;
++	return ret;
++}
++
++static int rpmb_ufs_write(const uint8_t *req_frames, uint32_t blk_cnt,
++			  uint8_t *resp_frames, uint32_t *resp_len,
++			  uint32_t frames_per_op)
++{
++	uint8_t cdb[SCSI_SEC_CDB_LEN];
++	uint32_t transfers;
++	int fd, ret = 0;
++	uint32_t i;
++
++	if (!blk_cnt || !frames_per_op ||
++	    frames_per_op > info.rel_wr_count ||
++	    blk_cnt % frames_per_op ||
++	    blk_cnt > (QS_RPMB_BUFFER_SIZE - 
++		       sizeof(struct qs_rpmb_rw_response)) / QS_RPMB_BLOCK_SIZE)
++		return -EINVAL;
++	transfers = blk_cnt / frames_per_op;
++	fd = rpmb_open_bsg();
++	if (fd < 0)
++		return fd;
++
++	for (i = 0; i < transfers; i++) {
++		uint32_t bytes = frames_per_op * QS_RPMB_BLOCK_SIZE;
++
++		build_security_cdb(cdb, SCSI_SEC_OUT_ID, bytes);
++		ret = scsi_bsg_ioctl(fd, cdb, sizeof(cdb),
++				     (void *)(uintptr_t)(req_frames +
++							 i * bytes),
++				     bytes, BSG_DIR_TO_DEV);
++		if (ret)
++			break;
++		build_security_cdb(cdb, SCSI_SEC_OUT_ID,
++				   QS_RPMB_BLOCK_SIZE);
++		ret = scsi_bsg_ioctl(fd, cdb, sizeof(cdb),
++				     (void *)(uintptr_t)read_result_reg_frame,
++				     QS_RPMB_BLOCK_SIZE, BSG_DIR_TO_DEV);
++		if (ret)
++			break;
++		build_security_cdb(cdb, SCSI_SEC_IN_ID,
++				   QS_RPMB_BLOCK_SIZE);
++		ret = scsi_bsg_ioctl(fd, cdb, sizeof(cdb), resp_frames,
++				     QS_RPMB_BLOCK_SIZE, BSG_DIR_FROM_DEV);
++		if (ret)
++			break;
++	}
++	close(fd);
++	if (!ret)
++		*resp_len = QS_RPMB_BLOCK_SIZE;
++	return ret;
++}
++
++static void write_rw_response(void *buffer, uint32_t command, int32_t status,
++			      uint32_t res_len, uint32_t version)
++{
++	struct qs_rpmb_rw_response response = {
++		.command = command,
++		.status = status,
++		.res_buff_len = res_len,
++		.res_buff_offset = sizeof(response),
++		.version = version,
++	};
++
++	memcpy(buffer, &response, sizeof(response));
++}
++
++static int handle_init(void *buffer)
++{
++	struct qs_rpmb_init_request request;
++	struct qs_rpmb_init_response_v2 response = { 0 };
++	int ret;
++
++	memcpy(&request, buffer, sizeof(request));
++	ret = rpmb_ensure_initialized();
++
++	if (request.version == QS_RPMB_LISTENER_VERSION_1) {
++		response.base.command = request.command;
++		response.base.version = QS_RPMB_LISTENER_VERSION_1;
++		response.base.status = ret;
++		response.base.num_sectors = info.size;
++		response.base.rel_wr_count = info.rel_wr_count;
++		memcpy(buffer, &response.base, sizeof(response.base));
++	} else if (request.version >= QS_RPMB_LISTENER_VERSION_2) {
++		/* Cap at version 2, matching the MinkIPC listener response. */
++		response.base.command = request.command;
++		response.base.version = QS_RPMB_LISTENER_VERSION_2;
++		response.base.status = ret;
++		response.base.num_sectors = info.size;
++		response.base.rel_wr_count = info.rel_wr_count;
++		response.dev_type = info.dev_type;
++		memcpy(buffer, &response, sizeof(response));
++	} else {
++		response.base.command = request.command;
++		response.base.version = QS_RPMB_LISTENER_VERSION_1;
++		response.base.status = -1;
++		memcpy(buffer, &response.base, sizeof(response.base));
++	}
++	fprintf(stderr,
++		"event=rpmb_call op=init version=%u status=%d sectors=%u rel_wr_count=%u dev_type=%u\n",
++		request.version, ret, info.size, info.rel_wr_count,
++		info.dev_type);
++	return 0;
++}
++
++static int handle_rw(void *buffer, size_t size, bool write)
++{
++	struct qs_rpmb_rw_request request;
++	struct qs_rpmb_rw_response response = { 0 };
++	uint32_t frames_bytes;
++	uint8_t *frames = NULL;
++	uint32_t res_len = 0;
++	int ret = 0;
++
++	memcpy(&request, buffer, sizeof(request));
++	if (size < QS_RPMB_BUFFER_SIZE || !request.num_sectors ||
++	    request.req_buff_offset > size ||
++	    request.req_buff_len > size - request.req_buff_offset ||
++	    request.num_sectors > (QS_RPMB_BUFFER_SIZE -
++				   sizeof(response)) / QS_RPMB_BLOCK_SIZE) {
++		fprintf(stderr,
++			"event=rpmb_error where=rw_header op=0x%x size=%zu sectors=%u req_len=%u req_off=%u version=%u rel_wr_count=%u\n",
++			request.command, size, request.num_sectors,
++			request.req_buff_len, request.req_buff_offset,
++			request.version, request.rel_wr_count);
++		write_rw_response(buffer, request.command, -EINVAL, 0,
++				  request.version);
++		return 0;
++	}
++	ret = rpmb_ensure_initialized();
++	if (ret) {
++		write_rw_response(buffer, request.command, ret, 0,
++				  request.version);
++		return 0;
++	}
++	frames_bytes = request.num_sectors * QS_RPMB_BLOCK_SIZE;
++	/* Reads carry a single request frame; writes carry every frame. */
++	if (request.req_buff_len < (write ? frames_bytes :
++				    QS_RPMB_BLOCK_SIZE)) {
++		fprintf(stderr,
++			"event=rpmb_error where=rw_len op=0x%x sectors=%u req_len=%u need=%u\n",
++			request.command, request.num_sectors,
++			request.req_buff_len,
++			write ? frames_bytes : QS_RPMB_BLOCK_SIZE);
++		write_rw_response(buffer, request.command, -EINVAL, 0,
++				  request.version);
++		return 0;
++	}
++	frames = calloc(1, frames_bytes);
++	if (!frames) {
++		write_rw_response(buffer, request.command, -ENOMEM, 0,
++				  request.version);
++		return 0;
++	}
++	memcpy(frames, (uint8_t *)buffer + request.req_buff_offset,
++	       write ? frames_bytes : QS_RPMB_BLOCK_SIZE);
++	if (write)
++		ret = rpmb_ufs_write(frames, request.num_sectors,
++				     (uint8_t *)buffer + sizeof(response),
++				     &res_len, request.rel_wr_count);
++	else
++		ret = rpmb_ufs_read(frames, request.num_sectors,
++				    (uint8_t *)buffer + sizeof(response),
++				    &res_len);
++	free(frames);
++	if (ret)
++		res_len = 0;
++	response.command = request.command;
++	response.status = ret;
++	response.res_buff_len = res_len;
++	response.res_buff_offset = sizeof(response);
++	response.version = request.version;
++	memcpy(buffer, &response, sizeof(response));
++	fprintf(stderr,
++		"event=rpmb_call op=%s sectors=%u status=%d res_len=%u rel_wr_count=%u\n",
++		write ? "write" : "read", request.num_sectors, ret, res_len,
++		request.rel_wr_count);
++	return 0;
++}
++
++static int handle_partition(void *buffer)
++{
++	struct qs_rpmb_partition_request request;
++	struct qs_rpmb_partition_response response = { 0 };
++
++	memcpy(&request, buffer, sizeof(request));
++	response.command = request.command;
++	response.status = -1;
++	response.num_partitions = 0;
++	response.rsp_buff_offset = sizeof(response);
++	memcpy(buffer, &response, sizeof(response));
++	fprintf(stderr,
++		"event=rpmb_call op=partition version=0x%x dev_id=%u status=-1\n",
++		request.version, request.dev_id);
++	return 0;
++}
++
++int qs_rpmb_dispatch(struct qs_store *store, void *buffer, size_t size)
++{
++	uint32_t command;
++
++	(void)store;
++	if (!buffer || size < QS_RPMB_BUFFER_SIZE)
++		return -EINVAL;
++	memcpy(&command, buffer, sizeof(command));
++	switch (command) {
++	case QS_RPMB_CMD_INIT:
++		return handle_init(buffer);
++	case QS_RPMB_CMD_READ:
++		return handle_rw(buffer, size, false);
++	case QS_RPMB_CMD_WRITE:
++		return handle_rw(buffer, size, true);
++	case QS_RPMB_CMD_PARTITION:
++		return handle_partition(buffer);
++	default:
++		fprintf(stderr, "event=rpmb_error where=dispatch op=0x%x\n",
++			command);
++		return -EINVAL;
++	}
++}
+diff --git a/src/services.c b/src/services.c
+index e323233..27d88f9 100644
+--- a/src/services.c
++++ b/src/services.c
+@@ -4,6 +4,7 @@
+ const struct qs_service qs_builtin_services[] = {
+ 	{ QS_FS_SERVICE_ID, QS_FS_BUFFER_SIZE, qs_fs_dispatch, qs_fs_reset },
+ 	{ QS_GPFS_SERVICE_ID, QS_GPFS_BUFFER_SIZE, qs_gpfs_dispatch, NULL },
++	{ QS_RPMB_SERVICE_ID, QS_RPMB_BUFFER_SIZE, qs_rpmb_dispatch, NULL },
+ };
+ 
+ const size_t qs_builtin_service_count =
+diff --git a/src/transport_qseecom.c b/src/transport_qseecom.c
+index bd3af0a..5c0a249 100644
+--- a/src/transport_qseecom.c
++++ b/src/transport_qseecom.c
+@@ -91,6 +91,11 @@ static int serve_qseecom(struct qs_store *store, const struct qs_service *servic
+ 		send->ret = 1; send->num_params = 1;
+ 		if (selected && !selected->service->dispatch(store, selected->memory.address,
+ 							 selected->memory.size)) send->ret = 0;
++		fprintf(stderr, "event=listener_call id=%u gen=%u cmd=%u ret=%u\n",
++			recv->func,
++			(unsigned)recv_params[0].a,
++			selected ? *(uint32_t *)selected->memory.address : 0u,
++			(unsigned)send->ret);
+ 		send_params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_OUTPUT;
+ 		send_params[0].a = recv_params[0].a;
+ 		data.buf_ptr = (uintptr_t)send_storage; data.buf_len = sizeof(send_storage);
+diff --git a/tests/test_protocol.c b/tests/test_protocol.c
+index 1bd1001..0737d72 100644
+--- a/tests/test_protocol.c
++++ b/tests/test_protocol.c
+@@ -132,5 +132,19 @@ int main(void)
+ 	snprintf(file, sizeof(file), "%s/evil", root); assert(!symlink("/tmp", file));
+ 	memset(b, 0, QS_GPFS_BUFFER_SIZE); p32(b, 1); strcpy((char *)b + 4, "evil/escaped");
+ 	p32(b + 0x108, 1); b[0x110] = 1; assert(!qs_gpfs_dispatch(&store, b, QS_GPFS_BUFFER_SIZE)); assert(u32(b + 4) != 0);
++
++	/* RPMB listener: protocol validation and response framing. */
++	memset(b, 0, QS_RPMB_BUFFER_SIZE); p32(b, 0x101);
++	assert(qs_rpmb_dispatch(&store, b, 0x100) == -EINVAL);
++	memset(b, 0, QS_RPMB_BUFFER_SIZE); p32(b, 0x999);
++	assert(qs_rpmb_dispatch(&store, b, QS_RPMB_BUFFER_SIZE) == -EINVAL);
++	memset(b, 0, QS_RPMB_BUFFER_SIZE); p32(b, 0x104); p32(b + 4, 0x100); p32(b + 8, 3);
++	assert(!qs_rpmb_dispatch(&store, b, QS_RPMB_BUFFER_SIZE));
++	assert(u32(b) == 0x104 && u32(b + 4) == UINT32_MAX);
++	assert(u32(b + 8) == 0 && u32(b + 12) == 16);
++	memset(b, 0, QS_RPMB_BUFFER_SIZE); p32(b, 0x102); p32(b + 8, 0x1000);
++	assert(!qs_rpmb_dispatch(&store, b, QS_RPMB_BUFFER_SIZE));
++	assert(u32(b) == 0x102 && u32(b + 4) == (uint32_t)-EINVAL);
++	assert(u32(b + 8) == 0 && u32(b + 12) == 20);
+ 	qs_store_close(&store); free(b); puts("protocol tests: OK"); return 0;
+ }

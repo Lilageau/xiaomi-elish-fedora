@@ -1,0 +1,53 @@
+From: arch4elish <user@arch4elish.local>
+Subject: [PATCH] ASoC: cs35l41: ignore PDN_DONE timeout on elish
+
+On Xiaomi Pad 5 (elish) the CS35L41 INT_BOOST amplifiers do not raise
+the PDN_DONE status bit within the 100 ms polling window when GLOBAL_EN
+is cleared.  GLOBAL_EN is already cleared and the amplifiers power down
+correctly, but POST_PMD returns -ETIMEDOUT and DAPM logs a failure for
+every speaker on each stop.
+
+Demote the disable timeout to a rate-limited warning in cs35l41-lib and
+treat it as success in the elish Main AMP POST_PMD path.  Power-up
+handling is unchanged.
+
+Signed-off-by: arch4elish <user@arch4elish.local>
+---
+--- a/sound/soc/codecs/cs35l41-lib.c
++++ b/sound/soc/codecs/cs35l41-lib.c
+@@ -1286,8 +1286,15 @@
+ 		ret = regmap_read_poll_timeout(regmap, CS35L41_IRQ1_STATUS1,
+ 					int_status, int_status & pup_pdn_mask,
+ 					1000, 100000);
+-		if (ret)
+-			dev_err(dev, "Enable(%d) failed: %d\n", enable, ret);
++		if (ret) {
++			if (enable)
++				dev_err(dev, "Enable(%d) failed: %d\n",
++					enable, ret);
++			else
++				dev_warn_ratelimited(dev,
++					"Disable handshake timed out: %d\n",
++					ret);
++		}
+ 
+ 		/* Clear PUP/PDN status */
+ 		regmap_write(regmap, CS35L41_IRQ1_STATUS1, pup_pdn_mask);
+--- a/sound/soc/codecs/cs35l41.c
++++ b/sound/soc/codecs/cs35l41.c
+@@ -557,6 +557,15 @@
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type,
+ 					    0, &cs35l41->dsp.cs_dsp);
++		/*
++		 * On Xiaomi Pad 5 the PDN_DONE status bit is not raised within
++		 * the 100 ms polling window when shutting down an INT_BOOST
++		 * amplifier.  GLOBAL_EN was already cleared and the amplifier
++		 * powers down correctly, so don't fail DAPM POST_PMD for it.
++		 */
++		if (ret == -ETIMEDOUT &&
++		    cs35l41->hw_cfg.bst_type == CS35L41_INT_BOOST)
++			ret = 0;
+ 
+ 		regmap_multi_reg_write_bypassed(cs35l41->regmap,
+ 						cs35l41_pdn_patch,

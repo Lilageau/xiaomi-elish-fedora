@@ -1,0 +1,8 @@
+[Unit]
+Description=Apply low-latency BLE connection defaults to /etc/bluetooth/main.conf
+Before=bluetooth.service
+ConditionPathExists=/etc/bluetooth/main.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/elish/elish-bt-le-latency

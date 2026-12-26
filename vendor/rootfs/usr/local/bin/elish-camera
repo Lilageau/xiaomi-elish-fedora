@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""Touch-friendly GTK4 + Libadwaita camera app for Xiaomi Mi Pad 5 Pro (xiaomi-elish).
+
+Uses /usr/local/bin/elish-camera-engine (native libcamera + GPU SoftISP) for:
+  - 1920x1080 live viewfinder via zero-copy-style double-buffered /dev/shm
+  - Full-resolution still capture: 4200x3120 (13 MP) rear / 3272x2464 (8 MP) front
+    with 3-frame Lucky-Frame sharpest-frame anti-shake and EXIF APP1 metadata
+  - Tap-to-focus (AF-S), Continuous AF (AF-C), Manual focus slider (MF)
+  - PM8150L hardware flash / torch (Off / Auto / On / Torch)
+  - Display rotation awareness and zh/en bilingual UI
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import locale
+import mmap
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, Optional
+
+ENGINE_BIN = "/usr/local/bin/elish-camera-engine"
+FLASH_MODES = ("off", "auto", "on", "torch")
+
+
+def detect_zh() -> bool:
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        val = os.environ.get(var, "").lower()
+        if val:
+            return val.startswith("zh")
+    try:
+        loc = locale.getdefaultlocale()[0] or ""
+        return loc.lower().startswith("zh")
+    except Exception:
+        return False
+
+
+def get_strings(zh: Optional[bool] = None) -> Dict[str, str]:
+    if zh is None:
+        zh = detect_zh()
+    if zh:
+        return {
+            "app_title": "小米平板相机",
+            "rear_label": "后置 13MP",
+            "front_label": "前置 8MP",
+            "switch_tip": "切换前后摄像头",
+            "af_c": "AF-C",
+            "mf": "MF",
+            "af_idle": "待机",
+            "af_scan": "对焦中…",
+            "af_focused": "已合焦",
+            "af_failed": "未合焦",
+            "flash_off": "闪光: 关",
+            "flash_auto": "闪光: 自动",
+            "flash_on": "闪光: 开",
+            "flash_torch": "常亮补光",
+            "shutter": "拍照",
+            "saved": "已保存",
+            "focus_inf": "远",
+            "focus_macro": "近",
+            "gallery": "相册",
+            "starting": "正在启动相机…",
+            "capturing": "正在拍摄全分辨率照片…",
+        }
+    return {
+        "app_title": "Elish Camera",
+        "rear_label": "Rear 13MP",
+        "front_label": "Front 8MP",
+        "switch_tip": "Switch camera",
+        "af_c": "AF-C",
+        "mf": "MF",
+        "af_idle": "Idle",
+        "af_scan": "Focusing…",
+        "af_focused": "Focused",
+        "af_failed": "Unfocused",
+        "flash_off": "Flash: Off",
+        "flash_auto": "Flash: Auto",
+        "flash_on": "Flash: On",
+        "flash_torch": "Torch",
+        "shutter": "Capture",
+        "saved": "Saved",
+        "focus_inf": "Inf",
+        "focus_macro": "Macro",
+        "gallery": "Gallery",
+        "starting": "Starting camera…",
+        "capturing": "Capturing full-resolution photo…",
+    }
+
+
+def pictures_dir() -> Path:
+    xdg = os.environ.get("XDG_PICTURES_DIR")
+    base = Path(xdg) if xdg else Path.home() / "Pictures"
+    out = base / "Camera"
+    return out
+
+
+def make_photo_path(now: Optional[datetime.datetime] = None) -> Path:
+    if now is None:
+        now = datetime.datetime.now()
+    return pictures_dir() / f"IMG_{now.strftime('%Y%m%d_%H%M%S')}.jpg"
+
+
+def next_flash_mode(current: str) -> str:
+    try:
+        idx = FLASH_MODES.index(current)
+    except ValueError:
+        return "off"
+    return FLASH_MODES[(idx + 1) % len(FLASH_MODES)]
+
+
+def query_orientation_deg() -> int:
+    try:
+        import gi
+
+        from gi.repository import Gio
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.gnome.Mutter.DisplayConfig",
+            "/org/gnome/Mutter/DisplayConfig",
+            "org.gnome.Mutter.DisplayConfig",
+            "GetCurrentState",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            500,
+            None,
+        )
+        lms = res.unpack()[2]
+        for lm in lms:
+            if lm[4]:
+                return (int(lm[3]) & 3) * 90
+        if lms:
+            return (int(lms[0][3]) & 3) * 90
+    except Exception:
+        pass
+    return 0
+
+
+def run_app() -> int:
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, GLib, Gtk
+
+    tr = get_strings()
+
+    CSS = """
+    window.camera-win { background: #0e0e10; }
+    .cam-hud { background: rgba(18, 18, 22, 0.72); border-radius: 999px; padding: 4px 12px; color: #f5f5f7; }
+    .shutter-btn { min-width: 72px; min-height: 72px; border-radius: 999px; background: #ffffff; color: #111111; border: 4px solid rgba(255,255,255,0.45); }
+    .shutter-btn:hover { background: #e8e8ed; }
+    .shutter-btn:active { background: #d1d1d6; }
+    .round-btn { min-width: 48px; min-height: 48px; border-radius: 999px; background: rgba(255,255,255,0.16); color: #ffffff; }
+    .mode-active { background: #3584e4; color: #ffffff; }
+    """
+
+    class CameraWindow(Adw.ApplicationWindow):
+        def __init__(self, app: Adw.Application) -> None:
+            super().__init__(application=app, title=tr["app_title"])
+            self.set_default_size(1100, 720)
+            self.add_css_class("camera-win")
+
+            self.is_rear = True
+            self.flash_mode = "off"
+            self.af_mode = "continuous"
+            self.last_photo: Optional[Path] = None
+            self.proc: Optional[subprocess.Popen] = None
+            self.shm_path: Optional[str] = None
+            self.shm_fd: Optional[int] = None
+            self.shm_map: Optional[mmap.mmap] = None
+            self.io_id = 0
+            self.line_buf = b""
+            self.capturing = False
+            self.updating_slider = False
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self.set_content(root)
+
+            # Top header bar (touch-friendly height)
+            header = Adw.HeaderBar()
+            self.cam_pill = Gtk.Label(label=tr["rear_label"])
+            self.cam_pill.add_css_class("cam-hud")
+            header.pack_start(self.cam_pill)
+
+            self.af_pill = Gtk.Label(label=tr["starting"])
+            self.af_pill.add_css_class("cam-hud")
+            header.set_title_widget(self.af_pill)
+
+            self.flash_btn = Gtk.Button(label=tr["flash_off"])
+            self.flash_btn.connect("clicked", self._on_flash_clicked)
+            header.pack_end(self.flash_btn)
+            root.append(header)
+
+            # Live viewfinder + focus ring overlay
+            self.overlay = Gtk.Overlay(vexpand=True, hexpand=True)
+            self.picture = Gtk.Picture(can_shrink=True, hexpand=True, vexpand=True)
+            self.picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+            self.overlay.set_child(self.picture)
+
+            self.focus_toast = Gtk.Label(label="")
+            self.focus_toast.add_css_class("cam-hud")
+            self.focus_toast.set_halign(Gtk.Align.CENTER)
+            self.focus_toast.set_valign(Gtk.Align.START)
+            self.focus_toast.set_margin_top(16)
+            self.focus_toast.set_visible(False)
+            self.overlay.add_overlay(self.focus_toast)
+
+            click = Gtk.GestureClick()
+            click.connect("pressed", self._on_viewfinder_tap)
+            self.picture.add_controller(click)
+            root.append(self.overlay)
+
+            # Focus control strip (rear camera)
+            self.focus_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.focus_box.set_margin_start(16)
+            self.focus_box.set_margin_end(16)
+            self.focus_box.set_margin_top(8)
+            self.focus_box.set_halign(Gtk.Align.CENTER)
+
+            self.btn_afc = Gtk.Button(label=tr["af_c"])
+            self.btn_mf = Gtk.Button(label=tr["mf"])
+            self.btn_afc.connect("clicked", lambda *_: self._set_af_mode("continuous"))
+            self.btn_mf.connect("clicked", lambda *_: self._set_af_mode("manual"))
+            for b in (self.btn_afc, self.btn_mf):
+                self.focus_box.append(b)
+
+            self.focus_box.append(Gtk.Label(label=tr["focus_inf"]))
+            self.lens_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 10.0, 0.1)
+            self.lens_scale.set_size_request(240, -1)
+            self.lens_scale.set_value(1.6)
+            self.lens_scale.connect("value-changed", self._on_lens_slider)
+            self.focus_box.append(self.lens_scale)
+            self.focus_box.append(Gtk.Label(label=tr["focus_macro"]))
+            root.append(self.focus_box)
+
+            # Bottom shutter bar
+            bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=36)
+            bottom.set_halign(Gtk.Align.CENTER)
+            bottom.set_margin_top(12)
+            bottom.set_margin_bottom(16)
+
+            self.gallery_btn = Gtk.Button(label=tr["gallery"])
+            self.gallery_btn.add_css_class("round-btn")
+            self.gallery_btn.connect("clicked", self._on_gallery_clicked)
+            bottom.append(self.gallery_btn)
+
+            self.shutter_btn = Gtk.Button(icon_name="camera-photo-symbolic")
+            self.shutter_btn.set_tooltip_text(tr["shutter"])
+            self.shutter_btn.add_css_class("shutter-btn")
+            self.shutter_btn.connect("clicked", self._on_shutter_clicked)
+            bottom.append(self.shutter_btn)
+
+            self.switch_btn = Gtk.Button(icon_name="camera-switch-symbolic")
+            self.switch_btn.set_tooltip_text(tr["switch_tip"])
+            self.switch_btn.add_css_class("round-btn")
+            self.switch_btn.connect("clicked", self._on_switch_clicked)
+            bottom.append(self.switch_btn)
+            root.append(bottom)
+
+            self._refresh_af_buttons()
+            self.connect("close-request", self._on_close)
+            self._start_engine()
+
+        def _show_toast(self, text: str, timeout_ms: int = 1800) -> None:
+            self.focus_toast.set_text(text)
+            self.focus_toast.set_visible(True)
+            GLib.timeout_add(timeout_ms, lambda: (self.focus_toast.set_visible(False), False)[1])
+
+        def _refresh_af_buttons(self) -> None:
+            for btn, mode in ((self.btn_afc, "continuous"), (self.btn_mf, "manual")):
+                if self.af_mode == mode:
+                    btn.add_css_class("mode-active")
+                else:
+                    btn.remove_css_class("mode-active")
+            self.focus_box.set_visible(self.is_rear)
+            self.flash_btn.set_visible(self.is_rear)
+            self.cam_pill.set_text(tr["rear_label"] if self.is_rear else tr["front_label"])
+
+        def _send_cmd(self, cmd: str) -> None:
+            if self.proc is not None and self.proc.stdin is not None:
+                try:
+                    self.proc.stdin.write((cmd + "\n").encode())
+                    self.proc.stdin.flush()
+                except OSError:
+                    pass
+
+        def _start_engine(self) -> None:
+            if not os.path.exists(ENGINE_BIN):
+                self._show_toast(f"Missing {ENGINE_BIN}", 5000)
+                return
+            self.proc = subprocess.Popen(
+                [ENGINE_BIN],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            fd = self.proc.stdout.fileno()
+            os.set_blocking(fd, False)
+            self.io_id = GLib.io_add_watch(fd, GLib.IO_IN | GLib.IO_HUP, self._on_engine_io)
+
+        def _close_shm(self) -> None:
+            if self.shm_map is not None:
+                try:
+                    self.shm_map.close()
+                except Exception:
+                    pass
+                self.shm_map = None
+            if self.shm_fd is not None:
+                try:
+                    os.close(self.shm_fd)
+                except OSError:
+                    pass
+                self.shm_fd = None
+            self.shm_path = None
+
+        def _ensure_shm(self, path: str) -> Optional[mmap.mmap]:
+            if self.shm_path == path and self.shm_map is not None:
+                return self.shm_map
+            self._close_shm()
+            try:
+                fd = os.open(path, os.O_RDONLY)
+                size = os.fstat(fd).st_size
+                mm = mmap.mmap(fd, size, access=mmap.ACCESS_READ)
+                self.shm_path = path
+                self.shm_fd = fd
+                self.shm_map = mm
+                return mm
+            except OSError:
+                return None
+
+        def _on_engine_io(self, fd: int, condition) -> bool:
+            if condition & GLib.IO_HUP:
+                return False
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            if not chunk:
+                return False
+            self.line_buf += chunk
+            while b"\n" in self.line_buf:
+                line, self.line_buf = self.line_buf.split(b"\n", 1)
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line.decode("utf-8", "ignore"))
+                except ValueError:
+                    continue
+                self._handle_event(msg)
+            return True
+
+        def _handle_event(self, msg: dict) -> None:
+            ev = msg.get("event")
+            if ev == "frame":
+                mm = self._ensure_shm(str(msg["shm"]))
+                if mm is None:
+                    return
+                off = int(msg["offset"])
+                w = int(msg["width"])
+                h = int(msg["height"])
+                stride = int(msg["stride"])
+                data = mm[off : off + stride * h]
+                gbytes = GLib.Bytes.new(data)
+                tex = Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.B8G8R8X8, gbytes, stride)
+                self.picture.set_paintable(tex)
+
+                if self.is_rear:
+                    st = int(msg.get("af_state", 0))
+                    st_str = {0: tr["af_idle"], 1: tr["af_scan"], 2: tr["af_focused"], 3: tr["af_failed"]}.get(st, tr["af_idle"])
+                    fom = int(msg.get("fom", 0))
+                    self.af_pill.set_text(f"{st_str} · FoM {fom}")
+                    if self.af_mode != "manual":
+                        self.updating_slider = True
+                        self.lens_scale.set_value(float(msg.get("lens_pos", 1.6)))
+                        self.updating_slider = False
+                else:
+                    self.af_pill.set_text(f"{w}×{h} · {int(msg.get('cct', 5000))}K")
+            elif ev == "captured":
+                self.capturing = False
+                self.shutter_btn.set_sensitive(True)
+                p = Path(str(msg["path"]))
+                self.last_photo = p
+                mb = float(msg.get("size", 0)) / (1024 * 1024)
+                self._show_toast(f"{tr['saved']}: {p.name} ({msg['width']}×{msg['height']}, {mb:.1f} MB)", 2600)
+            elif ev == "error":
+                self.capturing = False
+                self.shutter_btn.set_sensitive(True)
+                self._show_toast(str(msg.get("message", "Error")), 3500)
+
+        def _set_af_mode(self, mode: str) -> None:
+            self.af_mode = mode
+            self._refresh_af_buttons()
+            self._send_cmd(f"af_mode {mode}")
+            if mode == "manual":
+                self._send_cmd(f"lens {self.lens_scale.get_value():.2f}")
+
+        def _on_viewfinder_tap(self, *_args) -> None:
+            if not self.is_rear or self.capturing:
+                return
+            self.af_mode = "auto"
+            self._refresh_af_buttons()
+            self._send_cmd("af_trigger")
+            self._show_toast(tr["af_scan"], 1000)
+
+        def _on_lens_slider(self, scale: Gtk.Scale) -> None:
+            if self.updating_slider or not self.is_rear:
+                return
+            self.af_mode = "manual"
+            self._refresh_af_buttons()
+            self._send_cmd(f"lens {scale.get_value():.2f}")
+
+        def _on_flash_clicked(self, *_args) -> None:
+            self.flash_mode = next_flash_mode(self.flash_mode)
+            self.flash_btn.set_label(tr[f"flash_{self.flash_mode}"])
+            self._send_cmd(f"flash {self.flash_mode}")
+
+        def _on_switch_clicked(self, *_args) -> None:
+            if self.capturing:
+                return
+            self.is_rear = not self.is_rear
+            if not self.is_rear:
+                self.flash_mode = "off"
+                self.flash_btn.set_label(tr["flash_off"])
+            self._refresh_af_buttons()
+            self._send_cmd("switch rear" if self.is_rear else "switch front")
+
+        def _on_shutter_clicked(self, *_args) -> None:
+            if self.capturing:
+                return
+            out_dir = pictures_dir()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_path = make_photo_path()
+            deg = query_orientation_deg()
+            self.capturing = True
+            self.shutter_btn.set_sensitive(False)
+            self.af_pill.set_text(tr["capturing"])
+            self._send_cmd(f"capture {out_path} {deg}")
+
+        def _on_gallery_clicked(self, *_args) -> None:
+            target = self.last_photo if (self.last_photo and self.last_photo.exists()) else pictures_dir()
+            target.mkdir(parents=True, exist_ok=True) if target.suffix == "" else None
+            try:
+                subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+
+        def shutdown_engine(self) -> None:
+            if self.io_id:
+                GLib.source_remove(self.io_id)
+                self.io_id = 0
+            if self.proc is not None:
+                self._send_cmd("quit")
+                try:
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                self.proc = None
+            self._close_shm()
+
+        def _on_close(self, *_args) -> bool:
+            self.shutdown_engine()
+            return False
+
+    class CameraApp(Adw.Application):
+        def __init__(self) -> None:
+            super().__init__(application_id="org.elish.Camera")
+            self.win: Optional[CameraWindow] = None
+
+        def do_activate(self) -> None:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS.encode())
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(),
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+            if not self.win:
+                self.win = CameraWindow(self)
+            self.win.present()
+
+        def do_shutdown(self) -> None:
+            if self.win is not None:
+                self.win.shutdown_engine()
+            Adw.Application.do_shutdown(self)
+
+    app = CameraApp()
+
+    def _on_sigterm(*_args) -> bool:
+        if app.win is not None:
+            app.win.shutdown_engine()
+        app.quit()
+        return False
+
+    try:
+        from gi.repository import GLibUnix
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _on_sigterm)
+    except Exception:
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _on_sigterm)
+    return app.run(None)
+
+
+def run_self_test() -> int:
+    zh = get_strings(True)
+    en = get_strings(False)
+    assert zh["app_title"] != en["app_title"]
+    assert set(zh.keys()) == set(en.keys())
+    assert next_flash_mode("off") == "auto"
+    assert next_flash_mode("auto") == "on"
+    assert next_flash_mode("on") == "torch"
+    assert next_flash_mode("torch") == "off"
+    p = make_photo_path(datetime.datetime(2026, 12, 23, 20, 30, 0))
+    assert p.name == "IMG_20261223_203000.jpg"
+    print("elish-camera self-test passed")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Elish Camera (GTK4 + native libcamera)")
+    parser.add_argument("--self-test", action="store_true", help="run offline unit checks and exit")
+    args = parser.parse_args()
+    if args.self_test:
+        return run_self_test()
+    return run_app()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

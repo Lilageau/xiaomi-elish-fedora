@@ -1,0 +1,642 @@
+#!/usr/bin/bash
+# Manage stock HyperOS 1 display color profiles, Night Light eye care, and
+# NT36523 panel CABC on Xiaomi Pad 5 Pro (elish).
+set -euo pipefail
+
+DT_ROOT=${ELISH_DISPLAY_DT_ROOT:-/proc/device-tree}
+DSI_OF_GLOB=${ELISH_DISPLAY_DSI_OF_GLOB:-/sys/bus/mipi-dsi/devices/*/of_node/compatible}
+ICC_DIR=${ELISH_DISPLAY_ICC_DIR:-/usr/share/color/icc/elish}
+GEN_SCRIPT=${ELISH_DISPLAY_GEN:-/usr/local/lib/elish-display-color/generate-icc.py}
+CONF_FILE=${ELISH_DISPLAY_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/elish-display-color.conf}
+CABC_GLOB=${ELISH_DISPLAY_CABC_GLOB:-/sys/bus/mipi-dsi/devices/*/cabc_mode}
+CONNECTOR=${ELISH_DISPLAY_CONNECTOR:-DSI-1}
+BACKEND_OVERRIDE=${ELISH_DISPLAY_BACKEND:-auto}
+
+usage() {
+    cat >&2 <<EOF
+usage: ${0##*/} <command> [args]
+  status                              show panel, backend, ICC, Night Light, CABC, HDR status
+  generate [DIR]                      generate stock BOE/CSOT ICC profiles & .cube LUTs
+  mode <original|vivid|p3|warm|cold|off>
+                                      apply stock ICC profile (colord or denialctl)
+  eyecare <off|low|medium|high|custom <4000..7000>>
+                                      GNOME Night Light or Denial stock eyeCare LUT
+  paper <off|color|bw>                stock PaperMode .cube LUT (Denial desktop LUT)
+  cabc <off|ui|still|moving>          set NT36523 panel CABC mode (needs patch 0029)
+  hdr <on [WHITE]|on-pq [WHITE]|off|status>
+                                      switch SDR/HDR (GNOME bt2100 or Denial srgb/bt2020)
+  apply [--if-unset] [--wait SECONDS] apply saved mode (default: original)
+EOF
+    exit 2
+}
+
+match_panel_compat() {
+    local compat=$1
+    if printf '%s\n' "$compat" | grep -qx 'xiaomi,elish-boe-nt36523'; then
+        printf 'boe\n'
+        return 0
+    fi
+    if printf '%s\n' "$compat" | grep -qx 'xiaomi,elish-csot-nt36523'; then
+        printf 'csot\n'
+        return 0
+    fi
+    return 1
+}
+
+detect_panel() {
+    if [ -n "${ELISH_DISPLAY_PANEL:-}" ]; then
+        case "$ELISH_DISPLAY_PANEL" in
+            boe|csot) printf '%s\n' "$ELISH_DISPLAY_PANEL"; return 0 ;;
+            *) echo "error: invalid ELISH_DISPLAY_PANEL '$ELISH_DISPLAY_PANEL' (expected boe|csot)" >&2; return 1 ;;
+        esac
+    fi
+    local f compat
+    # Fast path on live hardware: MIPI DSI device of_node/compatible works
+    # even where /proc/device-tree is a symlink.
+    # shellcheck disable=SC2086
+    for f in $DSI_OF_GLOB; do
+        [ -r "$f" ] || continue
+        compat=$(tr '\0' '\n' < "$f" 2>/dev/null || true)
+        if match_panel_compat "$compat"; then
+            return 0
+        fi
+    done
+    # Fallback: traverse $DT_ROOT/ (trailing slash follows symlink).
+    if [ -d "$DT_ROOT/" ]; then
+        while IFS= read -r -d '' f; do
+            compat=$(tr '\0' '\n' < "$f" 2>/dev/null || true)
+            if match_panel_compat "$compat"; then
+                return 0
+            fi
+        done < <(find "$DT_ROOT/" -maxdepth 6 -name compatible -print0 2>/dev/null)
+    fi
+    echo "error: could not detect elish panel vendor from $DSI_OF_GLOB or $DT_ROOT" >&2
+    return 1
+}
+
+detect_backend() {
+    case "$BACKEND_OVERRIDE" in
+        denial|colord)
+            printf '%s\n' "$BACKEND_OVERRIDE"
+            return 0
+            ;;
+        auto)
+            if command -v denialctl >/dev/null 2>&1 && denialctl color >/dev/null 2>&1; then
+                printf 'denial\n'
+                return 0
+            fi
+            printf 'colord\n'
+            return 0
+            ;;
+        *)
+            echo "error: invalid ELISH_DISPLAY_BACKEND '$BACKEND_OVERRIDE' (expected auto|denial|colord)" >&2
+            return 1
+            ;;
+    esac
+}
+
+find_cabc_node() {
+    local matches=()
+    local p
+    # shellcheck disable=SC2086
+    for p in $CABC_GLOB; do
+        [ -e "$p" ] && matches+=("$p")
+    done
+    if [ "${#matches[@]}" -eq 0 ]; then
+        return 1
+    fi
+    printf '%s\n' "${matches[0]}"
+}
+
+find_display_device() {
+    local out dev_id="" fallback="" line current_id=""
+    out=$(colormgr get-devices-by-kind display 2>/dev/null || true)
+    while IFS= read -r line; do
+        case "$line" in
+            "Device ID:"*)
+                current_id=${line#Device ID:}
+                current_id=${current_id#"${current_id%%[![:space:]]*}"}
+                if [ -z "$fallback" ]; then
+                    fallback=$current_id
+                fi
+                ;;
+            *"$CONNECTOR"*)
+                if [ -n "$current_id" ]; then
+                    dev_id=$current_id
+                    break
+                fi
+                ;;
+        esac
+    done <<< "$out"
+    if [ -n "$dev_id" ]; then
+        printf '%s\n' "$dev_id"
+        return 0
+    fi
+    if [ -n "$fallback" ]; then
+        printf '%s\n' "$fallback"
+        return 0
+    fi
+    return 1
+}
+
+backend_ready() {
+    local backend
+    backend=$(detect_backend) || return 1
+    if [ "$backend" = "denial" ]; then
+        command -v denialctl >/dev/null 2>&1 && denialctl color >/dev/null 2>&1
+    else
+        command -v colormgr >/dev/null 2>&1 && find_display_device >/dev/null 2>&1
+    fi
+}
+
+backend_has_profile() {
+    local backend
+    backend=$(detect_backend) || return 1
+    if [ "$backend" = "denial" ]; then
+        local line
+        line=$(denialctl color icc 2>/dev/null | grep -E "ICC: ${CONNECTOR} " | head -n 1 || true)
+        [ -n "$line" ] && [[ "$line" != *" none" ]]
+    else
+        local out
+        out=$(colormgr get-devices-by-kind display 2>/dev/null || true)
+        printf '%s\n' "$out" | grep -qE '^Profile '
+    fi
+}
+
+set_conf_key() {
+    local key=$1 val=$2
+    local dir tmp
+    dir=$(dirname "$CONF_FILE")
+    mkdir -p "$dir"
+    tmp=$(mktemp "${CONF_FILE}.XXXXXX")
+    if [ -f "$CONF_FILE" ]; then
+        grep -v "^${key}=" "$CONF_FILE" > "$tmp" || true
+    fi
+    printf '%s=%s\n' "$key" "$val" >> "$tmp"
+    mv "$tmp" "$CONF_FILE"
+}
+
+get_conf_key() {
+    local key=$1
+    if [ -f "$CONF_FILE" ]; then
+        sed -n "s/^${key}=//p" "$CONF_FILE" | head -n 1
+    fi
+}
+
+save_mode() {
+    set_conf_key MODE "$1"
+}
+
+load_mode() {
+    local m
+    m=$(get_conf_key MODE)
+    if [ -n "$m" ]; then
+        printf '%s\n' "$m"
+        return 0
+    fi
+    printf 'original\n'
+}
+
+save_cabc() {
+    set_conf_key CABC "$1"
+}
+
+load_cabc() {
+    local c
+    c=$(get_conf_key CABC)
+    if [ -n "$c" ]; then
+        printf '%s\n' "$c"
+        return 0
+    fi
+    printf 'ui\n'
+}
+
+mode_to_stem() {
+    case "$1" in
+        original|original-srgb) printf 'original-srgb\n' ;;
+        vivid|p3|warm|cold)     printf '%s\n' "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+ensure_icc_file() {
+    local panel=$1 stem=$2 fname
+    fname="elish-${panel}-${stem}.icc"
+    if [ -s "$ICC_DIR/$fname" ]; then
+        printf '%s\n' "$ICC_DIR/$fname"
+        return 0
+    fi
+    local fallback_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icc/elish"
+    if [ -s "$fallback_dir/$fname" ]; then
+        printf '%s\n' "$fallback_dir/$fname"
+        return 0
+    fi
+    if [ -x "$GEN_SCRIPT" ] || [ -f "$GEN_SCRIPT" ]; then
+        local target=$fallback_dir
+        if mkdir -p "$ICC_DIR" 2>/dev/null && [ -w "$ICC_DIR" ]; then
+            target=$ICC_DIR
+        else
+            mkdir -p "$fallback_dir"
+        fi
+        python3 "$GEN_SCRIPT" --panel "$panel" --out "$target"
+        if [ -s "$target/$fname" ]; then
+            printf '%s\n' "$target/$fname"
+            return 0
+        fi
+    fi
+    echo "error: ICC profile $fname not found in $ICC_DIR or $fallback_dir" >&2
+    return 1
+}
+
+extract_profile_id() {
+    sed -n 's/^Profile ID:[[:space:]]*//p' | head -n 1
+}
+
+cmd_generate() {
+    local out=${1:-$ICC_DIR}
+    if [ ! -f "$GEN_SCRIPT" ]; then
+        echo "error: generator not found: $GEN_SCRIPT" >&2
+        return 1
+    fi
+    python3 "$GEN_SCRIPT" --out "$out" --with-luts --verify
+    printf 'generated ICC profiles and .cube LUTs in %s\n' "$out"
+}
+
+cmd_mode() {
+    local req=${1:-}
+    [ -n "$req" ] || usage
+
+    local backend
+    backend=$(detect_backend)
+
+    if [ "$backend" = "denial" ]; then
+        if [ "$req" = "off" ]; then
+            denialctl color icc "$CONNECTOR" clear
+            save_mode off
+            printf 'mode: off (backend=denial output=%s)\n' "$CONNECTOR"
+            return 0
+        fi
+        local stem panel icc_path
+        stem=$(mode_to_stem "$req") || {
+            echo "error: unknown mode '$req' (expected original|vivid|p3|warm|cold|off)" >&2
+            return 2
+        }
+        panel=$(detect_panel)
+        icc_path=$(ensure_icc_file "$panel" "$stem")
+        denialctl color icc "$CONNECTOR" load "$icc_path"
+        save_mode "$req"
+        printf 'mode: %s (backend=denial panel=%s output=%s file=%s)\n' \
+            "$req" "$panel" "$CONNECTOR" "$icc_path"
+        return 0
+    fi
+
+    local dev_id
+    dev_id=$(find_display_device) || {
+        echo "error: no colord display device found" >&2
+        return 1
+    }
+
+    if [ "$req" = "off" ]; then
+        colormgr device-set-enabled "$dev_id" false
+        save_mode off
+        printf 'mode: off (device=%s)\n' "$dev_id"
+        return 0
+    fi
+
+    local stem panel icc_path prof_id
+    stem=$(mode_to_stem "$req") || {
+        echo "error: unknown mode '$req' (expected original|vivid|p3|warm|cold|off)" >&2
+        return 2
+    }
+    panel=$(detect_panel)
+    icc_path=$(ensure_icc_file "$panel" "$stem")
+
+    colormgr device-set-enabled "$dev_id" true
+    prof_id=$(colormgr find-profile-by-filename "$icc_path" 2>/dev/null | extract_profile_id || true)
+    if [ -z "$prof_id" ]; then
+        colormgr import-profile "$icc_path" >/dev/null 2>&1 || true
+        prof_id=$(colormgr find-profile-by-filename "$icc_path" 2>/dev/null | extract_profile_id || true)
+    fi
+    [ -n "$prof_id" ] || {
+        echo "error: failed to import/locate profile for $icc_path" >&2
+        return 1
+    }
+    colormgr device-add-profile "$dev_id" "$prof_id" >/dev/null 2>&1 || true
+    colormgr device-make-profile-default "$dev_id" "$prof_id"
+    save_mode "$req"
+    printf 'mode: %s (panel=%s device=%s profile=%s)\n' "$req" "$panel" "$dev_id" "$prof_id"
+}
+
+ensure_lut_file() {
+    local fname=$1
+    if [ -s "$ICC_DIR/$fname" ]; then
+        printf '%s\n' "$ICC_DIR/$fname"
+        return 0
+    fi
+    local fallback_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icc/elish"
+    if [ -s "$fallback_dir/$fname" ]; then
+        printf '%s\n' "$fallback_dir/$fname"
+        return 0
+    fi
+    if [ -f "$GEN_SCRIPT" ]; then
+        mkdir -p "$fallback_dir"
+        python3 "$GEN_SCRIPT" --out "$fallback_dir" --with-luts --verify
+        if [ -s "$fallback_dir/$fname" ]; then
+            printf '%s\n' "$fallback_dir/$fname"
+            return 0
+        fi
+    fi
+    echo "error: LUT file $fname not found in $ICC_DIR or $fallback_dir" >&2
+    return 1
+}
+
+cmd_eyecare() {
+    local level=${1:-}
+    [ -n "$level" ] || usage
+    local backend
+    backend=$(detect_backend)
+    local schema="org.gnome.settings-daemon.plugins.color"
+    local temp=""
+    case "$level" in
+        off)
+            if [ "$backend" = "denial" ]; then
+                denialctl color lut clear
+                printf 'eyecare: off (backend=denial)\n'
+            else
+                gsettings set "$schema" night-light-enabled false
+                printf 'eyecare: off\n'
+            fi
+            return 0
+            ;;
+        low)    temp=5500 ;;
+        medium) temp=4700 ;;
+        high)   temp=4000 ;;
+        custom)
+            temp=${2:-}
+            if ! [[ "$temp" =~ ^[0-9]+$ ]] || [ "$temp" -lt 4000 ] || [ "$temp" -gt 7000 ]; then
+                echo "error: custom temperature must be 4000..7000 K (stock eyeCare range)" >&2
+                return 2
+            fi
+            ;;
+        *)
+            echo "error: unknown eyecare level '$level' (expected off|low|medium|high|custom <4000..7000>)" >&2
+            return 2
+            ;;
+    esac
+    if [ "$backend" = "denial" ]; then
+        local lut_name="elish-eyecare-medium.cube"
+        case "$level" in
+            low)    lut_name="elish-eyecare-low.cube" ;;
+            medium) lut_name="elish-eyecare-medium.cube" ;;
+            high)   lut_name="elish-eyecare-high.cube" ;;
+            custom)
+                if [ "$temp" -ge 5100 ]; then
+                    lut_name="elish-eyecare-low.cube"
+                elif [ "$temp" -ge 4350 ]; then
+                    lut_name="elish-eyecare-medium.cube"
+                else
+                    lut_name="elish-eyecare-high.cube"
+                fi
+                ;;
+        esac
+        local lut_path
+        lut_path=$(ensure_lut_file "$lut_name")
+        denialctl color lut load "$lut_path"
+        printf 'eyecare: %s (backend=denial lut=%s)\n' "$level" "$lut_path"
+        return 0
+    fi
+    gsettings set "$schema" night-light-schedule-automatic false
+    gsettings set "$schema" night-light-schedule-from 0.0
+    gsettings set "$schema" night-light-schedule-to 24.0
+    gsettings set "$schema" night-light-temperature "$temp"
+    gsettings set "$schema" night-light-enabled true
+    printf 'eyecare: %s (%s K)\n' "$level" "$temp"
+}
+
+cmd_paper() {
+    local mode=${1:-}
+    [ -n "$mode" ] || usage
+    local backend
+    backend=$(detect_backend)
+    if [ "$backend" != "denial" ]; then
+        echo "error: paper 3D LUT mode requires Denial desktop LUT backend (on GNOME, use eyecare/Night Light)" >&2
+        return 1
+    fi
+    case "$mode" in
+        off)
+            denialctl color lut clear
+            printf 'paper: off (backend=denial)\n'
+            ;;
+        color|bw)
+            local lut_path
+            lut_path=$(ensure_lut_file "elish-paper-${mode}.cube")
+            denialctl color lut load "$lut_path"
+            printf 'paper: %s (backend=denial lut=%s)\n' "$mode" "$lut_path"
+            ;;
+        *)
+            echo "error: unknown paper mode '$mode' (expected off|color|bw)" >&2
+            return 2
+            ;;
+    esac
+}
+
+cmd_cabc() {
+    local mode=${1:-}
+    case "$mode" in
+        off|ui|still|moving) ;;
+        *)
+            echo "error: unknown cabc mode '$mode' (expected off|ui|still|moving)" >&2
+            return 2
+            ;;
+    esac
+    local node
+    if ! node=$(find_cabc_node); then
+        echo "error: cabc_mode sysfs node not found (kernel patch 0029 required)" >&2
+        return 1
+    fi
+    if [ ! -w "$node" ]; then
+        echo "error: $node is not writable (run as root or add udev rule)" >&2
+        return 1
+    fi
+    printf '%s\n' "$mode" > "$node"
+    save_cabc "$mode"
+    printf 'cabc: %s (%s)\n' "$mode" "$node"
+}
+
+gnome_set_color_mode() {
+    local connector=$1 mode=$2
+    local show scale="" transform=""
+    show=$(gdctl show 2>/dev/null || true)
+    scale=$(printf '%s\n' "$show" | sed -n 's/.*Scale:[[:space:]]*\([0-9.]*\).*/\1/p' | head -n 1)
+    transform=$(printf '%s\n' "$show" | sed -n 's/.*Transform:[[:space:]]*\([a-z0-9-]*\).*/\1/p' | head -n 1)
+    local args=(set -L -M "$connector" --primary)
+    [ -n "$scale" ] && args+=(--scale "$scale")
+    [ -n "$transform" ] && args+=(--transform "$transform")
+    args+=(--color-mode "$mode")
+    gdctl "${args[@]}"
+}
+
+cmd_hdr() {
+    local sub=${1:-status}
+    local hdr_backend="${ELISH_HDR_BACKEND:-auto}"
+    local connector="${ELISH_HDR_CONNECTOR:-$CONNECTOR}"
+    case "$hdr_backend" in
+        gnome|denial) ;;
+        auto)
+            if [ "$BACKEND_OVERRIDE" = "denial" ]; then
+                hdr_backend=denial
+            elif [ "$BACKEND_OVERRIDE" = "colord" ]; then
+                hdr_backend=gnome
+            elif command -v denialctl >/dev/null 2>&1 && denialctl color >/dev/null 2>&1; then
+                hdr_backend=denial
+            else
+                hdr_backend=gnome
+            fi
+            ;;
+        *)
+            echo "error: invalid ELISH_HDR_BACKEND '$hdr_backend' (expected auto|gnome|denial)" >&2
+            return 1
+            ;;
+    esac
+
+    case "$hdr_backend:$sub" in
+        denial:on)
+            local white=${2:-203}
+            denialctl color hdr "$connector" on "$white" srgb
+            ;;
+        denial:on-pq)
+            local white=${2:-203}
+            denialctl color hdr "$connector" on "$white" bt2020
+            ;;
+        denial:off)
+            denialctl color hdr "$connector" off
+            ;;
+        denial:status)
+            denialctl color hdr
+            ;;
+        gnome:on|gnome:on-pq)
+            gnome_set_color_mode "$connector" bt2100
+            ;;
+        gnome:off)
+            gnome_set_color_mode "$connector" default
+            ;;
+        gnome:status)
+            gdctl show --verbose | grep -E 'color-mode|supported-color-modes'
+            ;;
+        *)
+            usage
+            ;;
+    esac
+}
+
+cmd_apply() {
+    local if_unset=0 wait_sec=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --if-unset) if_unset=1; shift ;;
+            --wait)
+                wait_sec=${2:-}
+                [[ "$wait_sec" =~ ^[0-9]+$ ]] || { echo "error: --wait needs non-negative integer seconds" >&2; return 2; }
+                shift 2
+                ;;
+            *) usage ;;
+        esac
+    done
+    local waited=0
+    while ! backend_ready; do
+        if [ "$waited" -ge "$wait_sec" ]; then
+            echo "error: timed out waiting for display color backend (${wait_sec}s)" >&2
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    local target cabc_target cabc_node
+    cabc_target=$(load_cabc)
+    if cabc_node=$(find_cabc_node 2>/dev/null) && [ -w "$cabc_node" ]; then
+        case "$cabc_target" in
+            off|ui|still|moving)
+                printf '%s\n' "$cabc_target" > "$cabc_node"
+                ;;
+        esac
+    fi
+    target=$(load_mode)
+    if [ "$if_unset" -eq 1 ] && [ -f "$CONF_FILE" ]; then
+        if [ "$target" = "off" ] || backend_has_profile; then
+            printf 'apply: backend already configured (%s), keeping user selection\n' "$target"
+            return 0
+        fi
+        printf 'apply: backend has no active profile, applying saved mode %s\n' "$target"
+    fi
+    cmd_mode "$target"
+}
+
+cmd_status() {
+    local panel="unknown" backend="unknown"
+    panel=$(detect_panel 2>/dev/null || printf 'unknown')
+    backend=$(detect_backend 2>/dev/null || printf 'unknown')
+    printf 'panel: %s\n' "$panel"
+    printf 'backend: %s\n' "$backend"
+
+    if [ -d "$ICC_DIR" ]; then
+        local count
+        count=$(find "$ICC_DIR" -maxdepth 1 -name 'elish-*.icc' 2>/dev/null | wc -l | tr -d ' ')
+        printf 'icc_dir: %s (%s profiles)\n' "$ICC_DIR" "$count"
+    else
+        printf 'icc_dir: %s (missing)\n' "$ICC_DIR"
+    fi
+
+    printf 'saved_mode: %s\n' "$(load_mode)"
+    if [ "$backend" = "denial" ] && command -v denialctl >/dev/null 2>&1; then
+        printf 'denial:\n'
+        denialctl color 2>/dev/null | sed 's/^/  /' || true
+    elif command -v colormgr >/dev/null 2>&1; then
+        local dev_id
+        if dev_id=$(find_display_device 2>/dev/null); then
+            printf 'colord_device: %s\n' "$dev_id"
+            colormgr get-devices-by-kind display 2>/dev/null \
+                | grep -E '^(Object Path:|Device ID:|Enabled:|Default Profile:|Title:|Profile )' \
+                | sed 's/^/  /' || true
+        else
+            printf 'colord_device: none\n'
+        fi
+    else
+        printf 'colord_device: colormgr not installed\n'
+    fi
+
+    if command -v gsettings >/dev/null 2>&1; then
+        local nl_en nl_temp
+        nl_en=$(gsettings get org.gnome.settings-daemon.plugins.color night-light-enabled 2>/dev/null || printf 'unknown')
+        nl_temp=$(gsettings get org.gnome.settings-daemon.plugins.color night-light-temperature 2>/dev/null || printf 'unknown')
+        printf 'night_light: enabled=%s temperature=%s\n' "$nl_en" "$nl_temp"
+    fi
+
+    local cabc_node
+    if cabc_node=$(find_cabc_node 2>/dev/null); then
+        printf 'cabc_mode: %s (%s)\n' "$(cat "$cabc_node" 2>/dev/null || printf 'unreadable')" "$cabc_node"
+    else
+        printf 'cabc_mode: unavailable\n'
+    fi
+
+    local hdr_out=""
+    if hdr_out=$(cmd_hdr status 2>/dev/null) && [ -n "$hdr_out" ]; then
+        printf 'hdr:\n'
+        printf '%s\n' "$hdr_out" | sed 's/^/  /'
+    elif command -v elish-hdr >/dev/null 2>&1; then
+        printf 'hdr:\n'
+        elish-hdr status 2>/dev/null | sed 's/^/  /' || true
+    fi
+}
+
+case "${1:-status}" in
+    status)   shift || true; cmd_status "$@" ;;
+    generate) shift; cmd_generate "$@" ;;
+    mode)     shift; cmd_mode "$@" ;;
+    eyecare)  shift; cmd_eyecare "$@" ;;
+    paper)    shift; cmd_paper "$@" ;;
+    cabc)     shift; cmd_cabc "$@" ;;
+    hdr)      shift || true; cmd_hdr "$@" ;;
+    apply)    shift; cmd_apply "$@" ;;
+    -h|--help) usage ;;
+    *)        usage ;;
+esac

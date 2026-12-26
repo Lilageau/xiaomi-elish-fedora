@@ -1,0 +1,131 @@
+From: elish <elish@localhost>
+Subject: [PATCH] power: supply: sc8551_cp_manager: stop 1 Hz dual-gauge polling offline
+
+When TCPM is offline and no charge hold/thermal/sensor fault is active,
+sc8551_cpm_reg_work previously polled four bq27z561 properties across both
+I2C buses every second (~24 IRQs/s combined). Skip gauge reads in the clean
+offline state, back off offline ticks to 30 s, and wake immediately on
+PSY_EVENT_PROP_CHANGED from tcpm/smb5 or debugfs charge_limit/charge_paused
+writes.
+
+---
+--- a/drivers/power/supply/sc8551_cp_manager.c
++++ b/drivers/power/supply/sc8551_cp_manager.c
+@@ -45,6 +45,7 @@
+ #define SC8551_CPM_RES		2	/* 2:1 charge pump */
+ #define SC8551_CPM_STEP_MV	20
+ #define SC8551_CPM_REG_MS		1000
++#define SC8551_CPM_IDLE_MS		30000
+ #define SC8551_CPM_RAMP_UA	300000
+ #define SC8551_CPM_IBUS_GAP_MA	400
+ #define SC8551_CPM_MIN_HEADROOM_MV 200
+@@ -137,6 +138,7 @@
+ 	struct delayed_work keepalive_work;
+ 	/* closed-loop regulation tick */
+ 	struct delayed_work reg_work;
++	struct notifier_block psy_nb;
+ };
+ 
+ /* ------------------------------------------------------------------ */
+@@ -562,10 +564,25 @@
+ /* closed-loop regulation                                             */
+ /* ------------------------------------------------------------------ */
+ 
++static int sc8551_cpm_psy_notifier(struct notifier_block *nb,
++				   unsigned long event, void *data)
++{
++	struct sc8551_cpm *cpm = container_of(nb, struct sc8551_cpm, psy_nb);
++	struct power_supply *psy = data;
++
++	if (event == PSY_EVENT_PROP_CHANGED &&
++	    (psy == cpm->tcpm || psy == cpm->smb5_psy) &&
++	    READ_ONCE(cpm->auto_mode) && !READ_ONCE(cpm->suspended))
++		mod_delayed_work(system_wq, &cpm->reg_work, 0);
++
++	return NOTIFY_OK;
++}
++
+ static void sc8551_cpm_reg_work(struct work_struct *work)
+ {
+ 	struct sc8551_cpm *cpm = container_of(to_delayed_work(work),
+ 					    struct sc8551_cpm, reg_work);
++	unsigned long delay_ms = SC8551_CPM_REG_MS;
+ 	int online = TCPM_PSY_OFFLINE;
+ 	int usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+ 	int vbat_uv = 0, ibat_ua = 0, temp = 0, soc = 0;
+@@ -586,6 +603,26 @@
+ 		goto resched;
+ 	sc8551_cpm_tcpm_get(cpm, POWER_SUPPLY_PROP_USB_TYPE, &usb_type);
+ 
++	if (online == TCPM_PSY_OFFLINE) {
++		delay_ms = SC8551_CPM_IDLE_MS;
++		if (!READ_ONCE(cpm->charge_paused) &&
++		    !READ_ONCE(cpm->charge_limit) &&
++		    !cpm->charge_held && !cpm->thermal_lock &&
++		    !cpm->sensor_fault) {
++			sc8551_cpm_pump_off(cpm);
++			if (cpm->smb5_stopped) {
++				sc8551_cpm_smb5_sync(cpm, true, QCOM_SMB5_ICL);
++				cpm->smb5_stopped = false;
++			}
++			cpm->pps_on = false;
++			cpm->pps_tried = false;
++			cpm->topoff = false;
++			cpm->lowp = false;
++			cpm->target_fcc_ua = SC8551_CPM_FCC_START_UA;
++			goto resched;
++		}
++	}
++
+ 	/*
+ 	 * Every safety decision below needs fresh gauge data.  On a read
+ 	 * failure the pumps must not stay on.
+@@ -1017,7 +1054,7 @@
+ 	mutex_unlock(&cpm->lock);
+ 	if (READ_ONCE(cpm->auto_mode) && !READ_ONCE(cpm->suspended))
+ 		schedule_delayed_work(&cpm->reg_work,
+-				      msecs_to_jiffies(SC8551_CPM_REG_MS));
++				      msecs_to_jiffies(delay_ms));
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -1275,6 +1312,8 @@
+ 	if (val > 100)
+ 		return -EINVAL;
+ 	WRITE_ONCE(cpm->charge_limit, val);
++	if (READ_ONCE(cpm->auto_mode) && !READ_ONCE(cpm->suspended))
++		mod_delayed_work(system_wq, &cpm->reg_work, 0);
+ 	return 0;
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_charge_limit_fops,
+@@ -1294,6 +1333,8 @@
+ 	struct sc8551_cpm *cpm = data;
+ 
+ 	WRITE_ONCE(cpm->charge_paused, !!val);
++	if (READ_ONCE(cpm->auto_mode) && !READ_ONCE(cpm->suspended))
++		mod_delayed_work(system_wq, &cpm->reg_work, 0);
+ 	return 0;
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_charge_paused_fops,
+@@ -1633,6 +1674,12 @@
+ 	sc8551_cpm_cp_apply(cpm, false);
+ 	mutex_unlock(&cpm->lock);
+ 
++	cpm->psy_nb.notifier_call = sc8551_cpm_psy_notifier;
++	if (power_supply_reg_notifier(&cpm->psy_nb)) {
++		dev_warn(dev, "failed to register power_supply notifier\n");
++		cpm->psy_nb.notifier_call = NULL;
++	}
++
+ 	sc8551_cpm_debugfs_init(cpm);
+ 	schedule_delayed_work(&cpm->reg_work, 0);
+ 
+@@ -1649,6 +1696,8 @@
+ 
+ 	WRITE_ONCE(cpm->suspended, true);
+ 	cpm->auto_mode = false;
++	if (cpm->psy_nb.notifier_call)
++		power_supply_unreg_notifier(&cpm->psy_nb);
+ 	cancel_delayed_work_sync(&cpm->reg_work);
+ 	sc8551_cpm_keepalive_stop(cpm);
+ 	mutex_lock(&cpm->lock);

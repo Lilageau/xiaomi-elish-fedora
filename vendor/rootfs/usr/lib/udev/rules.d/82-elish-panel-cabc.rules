@@ -1,0 +1,3 @@
+# Allow desktop users in the video group to switch NT36523 panel CABC mode
+# and enable stock UI power-saving CABC by default at boot.
+SUBSYSTEM=="mipi-dsi", TEST=="cabc_mode", RUN+="/usr/bin/chgrp video /sys%p/cabc_mode", RUN+="/usr/bin/chmod 0664 /sys%p/cabc_mode", ATTR{cabc_mode}="ui"

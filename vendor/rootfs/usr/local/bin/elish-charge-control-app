@@ -1,0 +1,410 @@
+#!/usr/bin/python3
+"""Charging Control: pause charging or hold at 50, 80 or 90 percent.
+
+The switches are a draft until the top-right Apply button is pressed; then
+the request goes to the system-level elish-charge-control service, which
+persists the config and drives the kernel charge manager.
+
+The interface follows the session language (Chinese or English) and accepts
+ELISH_CHARGE_CONTROL_LANG=zh|en as an explicit override.
+"""
+
+from __future__ import annotations
+
+import locale
+import os
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
+from gi.repository import Adw, Gio, GLib, Gtk
+
+APP_ID = "org.elish.ChargingControl"
+BUS_NAME = "org.elish.ChargeControl"
+OBJECT_PATH = "/org/elish/ChargeControl"
+INTERFACE = "org.elish.ChargeControl1"
+LIMITS = (50, 80, 90)
+
+
+def detect_language() -> str:
+    override = os.environ.get("ELISH_CHARGE_CONTROL_LANG", "").strip().lower()
+    if override.startswith("zh"):
+        return "zh"
+    if override.startswith("en"):
+        return "en"
+    for key in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
+        value = os.environ.get(key, "")
+        for part in value.split(":"):
+            part = part.strip().lower()
+            if part.startswith("zh"):
+                return "zh"
+            if part.startswith("en"):
+                return "en"
+    try:
+        selected = locale.getlocale()[0] or ""
+    except (TypeError, ValueError):
+        selected = ""
+    return "zh" if selected.lower().startswith("zh") else "en"
+
+
+LANGUAGE = detect_language()
+
+TRANSLATIONS = {
+    "en": {},
+    "zh": {
+        "Charging Control": "充电控制",
+        "Apply": "应用",
+        "Save and apply these charging settings": "保存并应用这些充电设置",
+        "Status": "状态",
+        "Battery": "电池",
+        "Charging control": "充电控制",
+        "Checking…": "正在检查…",
+        "Charging settings": "充电设置",
+        "Changes take effect when Apply is pressed.": "点击“应用”后生效。",
+        "Enable charging control": "启用充电控制",
+        "Use the pause switch and charge limit below": "使用下方的暂停开关和充电上限",
+        "Pause charging": "暂停充电",
+        "Stop charging now until this switch is turned off": "开启后暂停充电，关闭后恢复",
+        "Charge limit": "充电上限",
+        "Hold charging at this battery level": "将充电保持在此电量",
+        "Hold charging at {limit}%": "将充电保持在此电量 {limit}%",
+        "Off (normal charging)": "关闭（正常充电）",
+        "Paused": "已暂停",
+        "Charge limit reached": "已达充电上限",
+        "Held while suspended": "休眠期间保持",
+        "Pause requested": "已请求暂停",
+        "Active, limit {limit}%": "已启用，上限 {limit}%",
+        "Bypass": "旁路供电",
+        "Kernel charge control unavailable": "内核充电控制不可用",
+        "Kernel charge control interface unavailable": "内核充电控制接口不可用",
+        "Backend unavailable": "后端不可用",
+        "Charging service is not running": "充电服务未运行",
+        "Could not apply: {error}": "应用失败：{error}",
+        "Charging settings applied": "充电设置已应用",
+        "Unknown": "未知",
+        "Charging": "充电中",
+        "Discharging": "放电中",
+        "Full": "已充满",
+        "Not charging": "未充电",
+    },
+}
+
+
+def tr(text: str) -> str:
+    return TRANSLATIONS.get(LANGUAGE, {}).get(text, text)
+
+
+def clean_error(error: GLib.Error) -> str:
+    message = error.message or "unknown error"
+    if "ServiceUnknown" in message or "NameHasNoOwner" in message:
+        return tr("Charging service is not running")
+    for prefix in (
+        "GDBus.Error:org.elish.ChargeControl.Error.Failed: ",
+        "GDBus.Error:org.freedesktop.DBus.Error.InvalidArgs: ",
+    ):
+        if message.startswith(prefix):
+            message = message[len(prefix):]
+            break
+    unavailable = "kernel charge control interface unavailable"
+    if message.startswith(unavailable):
+        return tr("Kernel charge control interface unavailable") + \
+            message[len(unavailable):]
+    return message
+
+
+class Backend:
+    def __init__(self) -> None:
+        self.connection = None
+
+    def _bus(self):
+        if self.connection is None:
+            self.connection = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        return self.connection
+
+    def get_status(self):
+        try:
+            reply = self._bus().call_sync(
+                BUS_NAME, OBJECT_PATH, INTERFACE, "GetStatus", None,
+                GLib.VariantType.new("(a{sv})"), Gio.DBusCallFlags.NONE,
+                2000, None)
+            raw, = reply.unpack()
+            status = {
+                "enabled": bool(raw.get("Enabled", False)),
+                "paused": bool(raw.get("Paused", False)),
+                "limit": int(raw.get("Limit", 80)),
+                "kernel_available": bool(raw.get("KernelAvailable", False)),
+                "held": bool(raw.get("Held", False)),
+                "hold_reason": str(raw.get("HoldReason", "")),
+                "bypass": bool(raw.get("Bypass", False)),
+                "bypass_icl": int(raw.get("BypassIcl", 0)),
+                "capacity": int(raw.get("Capacity", -1)),
+                "battery_status": str(raw.get("BatteryStatus", "Unknown")),
+                "error": str(raw.get("Error", "")),
+            }
+            return status, None
+        except GLib.Error as error:
+            self.connection = None
+            return None, clean_error(error)
+
+    def apply(self, enabled: bool, paused: bool, limit: int):
+        try:
+            self._bus().call_sync(
+                BUS_NAME, OBJECT_PATH, INTERFACE, "Apply",
+                GLib.Variant("(bbu)", (enabled, paused, limit)), None,
+                Gio.DBusCallFlags.NONE, 4000, None)
+            return None
+        except GLib.Error as error:
+            return clean_error(error)
+
+
+class ChargeWindow(Adw.ApplicationWindow):
+    def __init__(self, application: Adw.Application) -> None:
+        super().__init__(application=application, title=tr("Charging Control"))
+        self.set_default_size(480, 640)
+        self.backend = Backend()
+        self.status = None
+        self.status_error = ""
+        self.loaded = False
+        self.dirty = False
+        self.updating = False
+
+        self.header = Adw.HeaderBar()
+        self.apply_button = Gtk.Button(label=tr("Apply"))
+        self.apply_button.add_css_class("suggested-action")
+        self.apply_button.set_tooltip_text(
+            tr("Save and apply these charging settings"))
+        self.apply_button.set_sensitive(False)
+        self.apply_button.connect("clicked", self.on_apply)
+        self.header.pack_end(self.apply_button)
+
+        self.banner = Adw.Banner()
+        self.banner.set_revealed(False)
+
+        page = Adw.PreferencesPage()
+
+        status_group = Adw.PreferencesGroup(title=tr("Status"))
+        self.battery_row = Adw.ActionRow(
+            title=tr("Battery"), subtitle=tr("Checking…"))
+        self.control_row = Adw.ActionRow(
+            title=tr("Charging control"), subtitle=tr("Checking…"))
+        status_group.add(self.battery_row)
+        status_group.add(self.control_row)
+        page.add(status_group)
+
+        settings_group = Adw.PreferencesGroup(
+            title=tr("Charging settings"),
+            description=tr("Changes take effect when Apply is pressed."))
+        self.enable_row = Adw.SwitchRow(
+            title=tr("Enable charging control"),
+            subtitle=tr("Use the pause switch and charge limit below"))
+        self.pause_row = Adw.SwitchRow(
+            title=tr("Pause charging"),
+            subtitle=tr("Stop charging now until this switch is turned off"))
+        self.limit_row = Adw.ActionRow(
+            title=tr("Charge limit"),
+            subtitle=tr("Hold charging at this battery level"))
+
+        self.limit_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.limit_box.add_css_class("linked")
+        self.limit_buttons = {}
+        first = None
+        for limit in LIMITS:
+            button = Gtk.ToggleButton(label=f"{limit}%")
+            button.set_tooltip_text(
+                tr("Hold charging at {limit}%").format(limit=limit))
+            button.set_margin_top(6)
+            button.set_margin_bottom(6)
+            if first is not None:
+                button.set_group(first)
+            else:
+                first = button
+            button.connect("toggled", self.on_limit_toggled, limit)
+            self.limit_box.append(button)
+            self.limit_buttons[limit] = button
+        self.limit_row.add_suffix(self.limit_box)
+
+        self.updating = True
+        self.enable_row.connect("notify::active", self.on_control_changed)
+        self.pause_row.connect("notify::active", self.on_control_changed)
+        self.enable_row.set_active(False)
+        self.pause_row.set_active(False)
+        self.limit_buttons[80].set_active(True)
+        self.updating = False
+
+        settings_group.add(self.enable_row)
+        settings_group.add(self.pause_row)
+        settings_group.add(self.limit_row)
+        page.add(settings_group)
+
+        self.content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.content_box.append(self.banner)
+        self.content_box.append(page)
+        page.set_vexpand(True)
+
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(self.header)
+        toolbar.set_content(self.content_box)
+
+        self.toasts = Adw.ToastOverlay()
+        self.toasts.set_child(toolbar)
+        self.set_content(self.toasts)
+
+        self.update_sensitivity()
+        self.refresh()
+        GLib.timeout_add(2000, self.poll)
+
+    def selected_limit(self) -> int:
+        for limit, button in self.limit_buttons.items():
+            if button.get_active():
+                return limit
+        return 80
+
+    def set_controls(self, enabled: bool, paused: bool, limit: int) -> None:
+        self.updating = True
+        try:
+            self.enable_row.set_active(enabled)
+            self.pause_row.set_active(paused)
+            if limit in self.limit_buttons:
+                self.limit_buttons[limit].set_active(True)
+        finally:
+            self.updating = False
+        self.update_sensitivity()
+
+    def update_sensitivity(self) -> None:
+        enabled = self.enable_row.get_active()
+        self.pause_row.set_sensitive(enabled)
+        self.limit_row.set_sensitive(enabled)
+        available = bool(self.status and self.status.get("kernel_available"))
+        self.apply_button.set_sensitive(available)
+
+    def on_control_changed(self, *_args) -> None:
+        if self.updating:
+            return
+        self.dirty = True
+        self.update_sensitivity()
+
+    def on_limit_toggled(self, button: Gtk.ToggleButton, limit: int) -> None:
+        if self.updating or not button.get_active():
+            return
+        self.dirty = True
+
+    def show_error(self, message: str) -> None:
+        if message:
+            self.banner.set_title(message)
+            self.banner.set_revealed(True)
+        else:
+            self.banner.set_revealed(False)
+
+    def toast(self, text: str) -> None:
+        toast = Adw.Toast(title=text)
+        toast.set_timeout(3)
+        self.toasts.add_toast(toast)
+
+    def describe_control(self, status: dict) -> str:
+        if not status.get("kernel_available"):
+            return tr("Kernel charge control unavailable")
+        if not status.get("enabled"):
+            return tr("Off (normal charging)")
+        reason = status.get("hold_reason", "")
+        if reason == "paused":
+            text = tr("Paused")
+        elif reason == "limit":
+            text = tr("Charge limit reached")
+        elif reason == "suspended":
+            text = tr("Held while suspended")
+        elif status.get("paused"):
+            text = tr("Pause requested")
+        else:
+            text = tr("Active, limit {limit}%").format(
+                limit=status.get("limit", 80))
+        if status.get("bypass"):
+            text = f"{text} · {tr('Bypass')}"
+        return text
+
+    def apply_status(self, status: dict) -> None:
+        self.status = status
+        capacity = status.get("capacity", -1)
+        battery_status = status.get("battery_status", "Unknown")
+        battery_label = tr(battery_status)
+        if capacity >= 0:
+            self.battery_row.set_subtitle(f"{capacity}% ({battery_label})")
+        else:
+            self.battery_row.set_subtitle(battery_label or tr("Unknown"))
+        self.control_row.set_subtitle(self.describe_control(status))
+        if not self.dirty and status.get("kernel_available"):
+            self.set_controls(
+                bool(status.get("enabled", False)),
+                bool(status.get("paused", False)),
+                int(status.get("limit", 80)))
+            self.loaded = True
+        self.update_sensitivity()
+
+    def refresh(self) -> None:
+        status, error = self.backend.get_status()
+        if error is not None:
+            self.status = None
+            self.status_error = error
+            self.battery_row.set_subtitle(tr("Backend unavailable"))
+            self.control_row.set_subtitle(tr("Backend unavailable"))
+            self.show_error(error)
+            self.update_sensitivity()
+            return
+        self.status_error = ""
+        self.apply_status(status)
+        self.show_error(status.get("error", ""))
+        if status.get("error"):
+            self.banner.set_title(clean_error_text(status["error"]))
+
+    def poll(self) -> bool:
+        self.refresh()
+        return GLib.SOURCE_CONTINUE
+
+    def one_shot_refresh(self) -> bool:
+        self.refresh()
+        return GLib.SOURCE_REMOVE
+
+    def on_apply(self, _button) -> None:
+        enabled = self.enable_row.get_active()
+        paused = self.pause_row.get_active()
+        limit = self.selected_limit()
+        error = self.backend.apply(enabled, paused, limit)
+        if error is not None:
+            self.show_error(error)
+            self.toast(tr("Could not apply: {error}").format(error=error))
+            self.refresh()
+            return
+        self.dirty = False
+        self.toast(tr("Charging settings applied"))
+        GLib.timeout_add(1200, self.one_shot_refresh)
+
+
+def clean_error_text(message: str) -> str:
+    unavailable = "kernel charge control interface unavailable"
+    if message.startswith(unavailable):
+        return tr("Kernel charge control interface unavailable") + \
+            message[len(unavailable):]
+    return message
+
+
+class ChargeApplication(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID)
+        self.window = None
+
+    def do_activate(self) -> None:
+        if self.window is None:
+            self.window = ChargeWindow(self)
+        self.window.present()
+
+
+def main() -> int:
+    Adw.init()
+    app = ChargeApplication()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

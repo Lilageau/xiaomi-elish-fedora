@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Speaker DSP
+Name[zh_CN]=扬声器音效
+Comment=Audio X speaker tuning, Virtual Bass, and 10-band Equalizer
+Comment[zh_CN]=Audio X 扬声器调音、虚拟低音与 10 段均衡器
+Exec=/usr/local/bin/elish-speaker-dsp-app
+Icon=audio-speakers-symbolic
+Terminal=false
+Categories=AudioVideo;Audio;Settings;
+Keywords=audio;speaker;dsp;equalizer;dolby;bass;
+Keywords[zh_CN]=音频;扬声器;音效;均衡器;低音;杜比;
+StartupNotify=true
+StartupWMClass=org.elish.SpeakerDsp

@@ -28,10 +28,10 @@ fedora-elish/
 │   ├── update-package-README.md.in # README template inside the update package
 │   └── flash.bat           #   Windows one-click flash (erase dtbo_b + flash boot_b/esp/linux)
 ├── vendor/                 # vendored static assets (self-contained, no upstream dependency)
-│   ├── kernel/             #   pmOS kernel base config + 12 device patches + config fragments
+│   ├── kernel/             #   pmOS kernel base config + 34 device patches + config fragments
 │   │   ├── config-postmarketos-qcom-sm8250.aarch64
-│   │   ├── fragments/      #   Fedora kernel config fragments (ext4/btrfs-kept/landlock/bluetooth/THP/thermal/camera/debug)
-│   │   └── patches/        #   device patches 0001–0012 + series
+│   │   ├── fragments/      #   Fedora kernel config fragments (ext4/btrfs-kept/landlock/bluetooth/THP/thermal/camera/debug/charge/fingerprint/ThinLTO/GPS/no-BTF)
+│   │   └── patches/        #   device patches 0001–0034 + series
 │   ├── rootfs/             #   elish-* device services/scripts/UCM/dconf (incl. anti-brick service elish-mark-boot.service)
 │   ├── packages/patches/   #   local package patches for libssc / iio-sensor-proxy / libgtop
 │   ├── rpm/                #   elish-libcamera-tuning (libcamera SoftISP tuning, %config(noreplace))
@@ -175,10 +175,10 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash scripts/build-rootfs.sh
 
 ---
 
-## 5. Current status (2026-12-18)
+## 5. Current status (2026-12-26)
 
 - ✅ Boot chain (U-Boot / ESP / rootfs) — all three artifacts build and are checksum-verified
-- ✅ Kernel (12 patches + ext4 built-in + bluetooth + THP; btrfs kept built-in, f2fs removed) compiles — of which 0010–0012 (camera flash / `get_selection` / fastrpc CMA) were rebuild-verified on 2026-12-18 and take effect in the next release
+- ✅ Kernel (34 patches + ext4 built-in + bluetooth + THP + charge/fingerprint/GPS/ThinLTO; btrfs kept built-in, f2fs removed) local rebuild verified (2026-12-26 full upstream sync) — 34/34 patches, 12 fragments, 4 DTBs, 7 SHA256 checks all pass; BTF temporarily disabled for constrained build memory (fragment 97, removable on ≥16 GiB builders)
 - ✅ Root filesystem migrated btrfs → ext4 (label `linux`, 1% reserved blocks, e2fsck clean)
 - ✅ rootfs customization: LibreOffice removed, qbootctl compiled (aarch64 ELF), ext4 rootfs,
   firmware tree injected, elish-* services injected, sensor local packages (libssc /
@@ -199,7 +199,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash scripts/build-rootfs.sh
 - ✅ Four follow-ups landed (shipped in v20261216, synced from Arch upstream 2026-12-15): HDR tone-map fix (patch 0006, B-197/B-200/B-201 — PCC/GC now actually programmed to hardware, runtime knob `msm.hdr_curve`), camera orientation fix (new patches 0008/0009: rear rotation=0 / front 180, HFLIP/VFLIP hidden), GPU thermal throttling enabled (`CONFIG_DEVFREQ_THERMAL=y`, 85 °C passive trips can now downclock), mesa-turnip opt-in (`--with-turnip`, not in default image)
 - ✅ On-device verified (2026-12-15~16): GNOME desktop, touch / Wi-Fi / Bluetooth / camera / charging / suspend+resume / audio / ambient-light sensor / HDR all working — auto-rotation (accelerometer) still to confirm
 - ✅ dnf default repos pinned to USTC mirror (effective with v20261216; Fedora 45 uses dnf5; repo files live in `/usr/share/dnf5/repos.d/`, metalink auto-picks a throttled mirror like qlu → HTTP 429 stalls GNOME Software) — effective in the rebuilt rootfs
-- ✅ P0–P3 upstream fix ports landed and rebuild-verified (2026-12-18, no device flashing): 0012 fastrpc CMA (B-205/B-208, P0), 0010/0011 camera (B-202/B-203, P1), Debug Mode trio + 6→4 loader-entry debug entry (P2), `elish-libcamera-tuning` SoftISP tuning rpm (P3) — see `docs/改造补丁清单.md`
+- ✅ P0–P3 upstream fix ports landed and rebuild-verified (2026-12-18, no device flashing): 0012 fastrpc CMA (B-205/B-208, P0), 0010/0011 camera (B-202/B-203, P1), Debug Mode trio + dual-panel×normal/debug loader entries (P2), `elish-libcamera-tuning` SoftISP tuning rpm (P3) — see `docs/改造补丁清单.md`
 
 ---
 

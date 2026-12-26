@@ -1,11 +1,15 @@
 Subject: [PATCH] drm/panel: nt36523: round up elish 120 Hz pixel clock
 
-Integer division truncates the BOE (571898.88 kHz) and CSOT (626176.32 kHz)
-pixel clocks down to 571898 / 626176 kHz, producing ~119.9999 Hz.
-Mutter truncates that to 119999 mHz over wl_output and Waydroid's hwcomposer
-truncates it further to 119 Hz (8403361 ns), causing periodic frame drops
-against the real 120 Hz panel. Rounding up by <1 kHz keeps both modes at
-120.000 Hz (120000 mHz) without measurable timing drift.
+Integer division truncates the BOE (571898.88 kHz) and CSOT (626176.32
+kHz) pixel clocks down to 571898 / 626176 kHz, producing ~119.9999 Hz.
+Mutter truncates that to 119999 mHz over wl_output and Waydroid's
+hwcomposer truncates it further to 119 Hz (8403361 ns), causing periodic
+frame drops against the real 120 Hz panel. Rounding up by <1 kHz keeps
+both modes at 120.000 Hz (120000 mHz) without measurable timing drift.
+
+---
+ a/drivers/gpu/drm/panel/panel-novatek-nt36523.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
 
 --- a/drivers/gpu/drm/panel/panel-novatek-nt36523.c
 +++ b/drivers/gpu/drm/panel/panel-novatek-nt36523.c

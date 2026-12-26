@@ -1,0 +1,503 @@
+#!/usr/bin/python3
+"""System service for Elish charging pause and charge limit.
+
+Owns /etc/elish-charge-control.conf and applies it to the SC8551 charge
+manager debugfs interface.  The desktop app talks to this service on the
+system bus (org.elish.ChargeControl); SIGHUP or Reload re-reads the file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+DEFAULT_CONFIG_PATH = Path(os.environ.get(
+    "ELISH_CHARGE_CONTROL_CONFIG", "/etc/elish-charge-control.conf"))
+DEFAULT_DEBUGFS = Path(os.environ.get(
+    "ELISH_CHARGE_CONTROL_DEBUGFS", "/sys/kernel/debug/sc8551_cp_manager"))
+DEFAULT_POWER_SUPPLY = Path(os.environ.get(
+    "ELISH_CHARGE_CONTROL_POWER_SUPPLY", "/sys/class/power_supply"))
+ALLOWED_LIMITS = (50, 80, 90)
+DEFAULT_LIMIT = 80
+BUS_NAME = "org.elish.ChargeControl"
+OBJECT_PATH = "/org/elish/ChargeControl"
+INTERFACE = "org.elish.ChargeControl1"
+DBUS_FAILED = "org.elish.ChargeControl.Error.Failed"
+
+HOLD_TEXT = {
+    0: "",
+    1: "paused",
+    2: "limit",
+    3: "suspended",
+}
+
+INTROSPECTION_XML = """<node>
+  <interface name="org.elish.ChargeControl1">
+    <method name="GetStatus">
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+    <method name="Apply">
+      <arg name="enabled" type="b" direction="in"/>
+      <arg name="paused" type="b" direction="in"/>
+      <arg name="limit" type="u" direction="in"/>
+    </method>
+    <method name="Reload"/>
+  </interface>
+</node>"""
+
+
+class ConfigError(ValueError):
+    """The configuration file or an Apply request is invalid."""
+
+
+class KernelError(RuntimeError):
+    """The kernel charge-control interface rejected a read or write."""
+
+
+def log(message: str) -> None:
+    print(f"elish-charge-control: {message}", file=sys.stderr, flush=True)
+
+
+@dataclass
+class ChargeConfig:
+    enabled: bool = False
+    paused: bool = False
+    limit: int = DEFAULT_LIMIT
+
+    def validated(self) -> "ChargeConfig":
+        if not isinstance(self.enabled, bool):
+            raise ConfigError("enabled must be a boolean")
+        if not isinstance(self.paused, bool):
+            raise ConfigError("paused must be a boolean")
+        if isinstance(self.limit, bool) or self.limit not in ALLOWED_LIMITS:
+            raise ConfigError(
+                f"limit must be one of {', '.join(str(v) for v in ALLOWED_LIMITS)}")
+        return ChargeConfig(self.enabled, self.paused, int(self.limit))
+
+
+def parse_bool(raw: str, key: str) -> bool:
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{key} must be true or false, got {raw!r}")
+
+
+def load_config(path: Path) -> ChargeConfig:
+    config = ChargeConfig()
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return config
+    except OSError as error:
+        raise ConfigError(f"cannot read {path}: {error}") from error
+
+    seen: set[str] = set()
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if not sep or not key:
+            raise ConfigError(f"{path}:{lineno}: expected key = value")
+        if key in seen:
+            raise ConfigError(f"{path}:{lineno}: duplicate key {key!r}")
+        seen.add(key)
+        if key == "enabled":
+            config.enabled = parse_bool(value, key)
+        elif key == "paused":
+            config.paused = parse_bool(value, key)
+        elif key == "limit":
+            try:
+                limit = int(value)
+            except ValueError as error:
+                raise ConfigError(
+                    f"{path}:{lineno}: limit must be an integer") from error
+            if limit not in ALLOWED_LIMITS:
+                raise ConfigError(
+                    f"{path}:{lineno}: limit must be one of "
+                    f"{', '.join(str(v) for v in ALLOWED_LIMITS)}")
+            config.limit = limit
+        else:
+            raise ConfigError(f"{path}:{lineno}: unknown key {key!r}")
+    return config.validated()
+
+
+def format_config(config: ChargeConfig) -> str:
+    return "\n".join([
+        "# Charging control policy for elish-charge-control.",
+        "# enabled=false leaves normal charging untouched; when enabled, paused",
+        "# stops charging now and limit holds charging at 50, 80 or 90 percent.",
+        f"enabled={'true' if config.enabled else 'false'}",
+        f"paused={'true' if config.paused else 'false'}",
+        f"limit={config.limit}",
+        "",
+    ])
+
+
+def save_config(path: Path, config: ChargeConfig) -> None:
+    config = config.validated()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(format_config(config))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+class KernelControl:
+    """Access the sc8551-cp-manager charge-control debugfs files."""
+
+    CONTROL_FILES = ("charge_limit", "charge_paused", "charge_hold")
+
+    def __init__(self, debugfs: Path = DEFAULT_DEBUGFS,
+                 power_supply: Path = DEFAULT_POWER_SUPPLY) -> None:
+        self.debugfs = Path(debugfs)
+        self.power_supply = Path(power_supply)
+
+    @property
+    def available(self) -> bool:
+        return all((self.debugfs / name).is_file()
+                   for name in self.CONTROL_FILES)
+
+    def missing(self) -> str:
+        missing = [name for name in self.CONTROL_FILES
+                   if not (self.debugfs / name).is_file()]
+        return ", ".join(missing)
+
+    def _read(self, name: str) -> int:
+        path = self.debugfs / name
+        try:
+            return int(path.read_text().strip())
+        except FileNotFoundError as error:
+            raise KernelError(
+                f"missing kernel charge control file {path}") from error
+        except (OSError, ValueError) as error:
+            raise KernelError(f"cannot read {path}: {error}") from error
+
+    def _write(self, name: str, value: int) -> None:
+        path = self.debugfs / name
+        try:
+            path.write_text(f"{value}\n")
+        except OSError as error:
+            raise KernelError(f"cannot write {path}: {error}") from error
+
+    def apply(self, config: ChargeConfig) -> None:
+        if not self.available:
+            raise KernelError(
+                "kernel charge control interface unavailable "
+                f"(missing {self.missing()} under {self.debugfs})")
+        if config.enabled:
+            self._write("charge_limit", config.limit)
+            self._write("charge_paused", 1 if config.paused else 0)
+            expected_limit = config.limit
+            expected_paused = 1 if config.paused else 0
+        else:
+            self._write("charge_paused", 0)
+            self._write("charge_limit", 0)
+            expected_limit = 0
+            expected_paused = 0
+        actual_limit = self._read("charge_limit")
+        actual_paused = self._read("charge_paused")
+        if actual_limit != expected_limit or actual_paused != expected_paused:
+            raise KernelError(
+                "kernel charge control readback mismatch "
+                f"(limit={actual_limit}/{expected_limit}, "
+                f"paused={actual_paused}/{expected_paused})")
+
+    def hold(self) -> int:
+        value = self._read("charge_hold")
+        if value not in HOLD_TEXT:
+            raise KernelError(f"unknown charge_hold value {value}")
+        return value
+
+    def optional(self, name: str) -> int | None:
+        try:
+            return int((self.debugfs / name).read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    def battery(self) -> tuple[int, str]:
+        capacity = -1
+        status = "Unknown"
+        try:
+            capacity = int(
+                (self.power_supply / "battery" / "capacity").read_text().strip())
+        except (OSError, ValueError):
+            pass
+        try:
+            status = (
+                self.power_supply / "battery" / "status").read_text().strip()
+        except OSError:
+            pass
+        return capacity, status
+
+
+class ChargeController:
+    def __init__(self, config_path: Path, kernel: KernelControl) -> None:
+        self.config_path = Path(config_path)
+        self.kernel = kernel
+        self.config = ChargeConfig()
+        self.config_error = ""
+        self.kernel_error = ""
+
+    def load_config(self) -> bool:
+        try:
+            self.config = load_config(self.config_path)
+        except ConfigError as error:
+            self.config_error = f"invalid config: {error}"
+            log(f"error: {self.config_error}")
+            return False
+        self.config_error = ""
+        return True
+
+    def apply_kernel(self) -> bool:
+        try:
+            self.kernel.apply(self.config)
+        except KernelError as error:
+            self.kernel_error = str(error)
+            log(f"error: {self.kernel_error}")
+            return False
+        self.kernel_error = ""
+        return True
+
+    def initial_load(self) -> None:
+        self.load_config()
+        if self.apply_kernel():
+            log(f"applied enabled={self.config.enabled} "
+                f"paused={self.config.paused} limit={self.config.limit}%")
+
+    def reload(self) -> bool:
+        if not self.load_config():
+            return False
+        if not self.apply_kernel():
+            return False
+        log(f"reloaded enabled={self.config.enabled} "
+            f"paused={self.config.paused} limit={self.config.limit}%")
+        return True
+
+    def persist_and_apply(self, enabled: bool, paused: bool, limit: int) -> None:
+        config = ChargeConfig(bool(enabled), bool(paused), int(limit)).validated()
+        try:
+            save_config(self.config_path, config)
+        except OSError as error:
+            self.config_error = f"cannot save {self.config_path}: {error}"
+            raise ConfigError(self.config_error) from error
+        self.config = config
+        self.config_error = ""
+        if not self.apply_kernel():
+            raise KernelError(self.kernel_error)
+        log(f"applied enabled={config.enabled} paused={config.paused} "
+            f"limit={config.limit}%")
+
+    def restore_defaults(self) -> None:
+        try:
+            self.kernel.apply(ChargeConfig())
+        except KernelError as error:
+            log(f"warning: cannot restore default charge control: {error}")
+
+    def status(self) -> dict:
+        hold = None
+        kernel_error = ""
+        if self.kernel.available:
+            try:
+                hold = self.kernel.hold()
+            except KernelError as error:
+                kernel_error = str(error)
+        else:
+            kernel_error = (
+                "kernel charge control interface unavailable "
+                f"(missing {self.kernel.missing()} under {self.kernel.debugfs})")
+        bypass_state = self.kernel.optional("charge_bypass")
+        bypass_icl = self.kernel.optional("bypass_icl")
+        capacity, battery_status = self.kernel.battery()
+        errors = [error for error in
+                  (self.config_error, self.kernel_error or kernel_error) if error]
+        return {
+            "enabled": self.config.enabled,
+            "paused": self.config.paused,
+            "limit": self.config.limit,
+            "kernel_available": hold is not None,
+            "held": bool(hold),
+            "hold_reason": HOLD_TEXT.get(hold, ""),
+            "bypass": bypass_state == 1,
+            "bypass_icl": bypass_icl if bypass_icl and bypass_icl > 0 else 0,
+            "capacity": capacity,
+            "battery_status": battery_status,
+            "error": "; ".join(errors),
+        }
+
+
+def status_variant(controller: ChargeController):
+    from gi.repository import GLib
+
+    status = controller.status()
+    return GLib.Variant("a{sv}", {
+        "Enabled": GLib.Variant("b", status["enabled"]),
+        "Paused": GLib.Variant("b", status["paused"]),
+        "Limit": GLib.Variant("u", status["limit"]),
+        "KernelAvailable": GLib.Variant("b", status["kernel_available"]),
+        "Held": GLib.Variant("b", status["held"]),
+        "HoldReason": GLib.Variant("s", status["hold_reason"]),
+        "Bypass": GLib.Variant("b", status["bypass"]),
+        "BypassIcl": GLib.Variant("u", status["bypass_icl"]),
+        "Capacity": GLib.Variant("i", status["capacity"]),
+        "BatteryStatus": GLib.Variant("s", status["battery_status"]),
+        "Error": GLib.Variant("s", status["error"]),
+    })
+
+
+def serve(controller: ChargeController) -> int:
+    try:
+        from gi.repository import Gio, GLib
+    except ImportError as error:
+        log(f"error: PyGObject is unavailable: {error}")
+        return 1
+
+    loop = GLib.MainLoop()
+    status = 0
+    registration = None
+    owner_id = None
+    owned = False
+
+    def method_call(connection, sender, path, interface, method, parameters,
+                    invocation):
+        if method == "GetStatus":
+            invocation.return_value(
+                GLib.Variant.new_tuple(status_variant(controller)))
+            return
+        if method == "Apply":
+            enabled, paused, limit = parameters.unpack()
+            try:
+                controller.persist_and_apply(enabled, paused, limit)
+            except ConfigError as error:
+                invocation.return_dbus_error(
+                    "org.freedesktop.DBus.Error.InvalidArgs", str(error))
+            except KernelError as error:
+                invocation.return_dbus_error(DBUS_FAILED, str(error))
+            else:
+                invocation.return_value(None)
+            return
+        if method == "Reload":
+            if controller.reload():
+                invocation.return_value(None)
+            else:
+                invocation.return_dbus_error(
+                    DBUS_FAILED,
+                    controller.config_error or controller.kernel_error or
+                    "reload failed")
+            return
+        invocation.return_dbus_error(
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            f"Unknown method {method}")
+
+    def reload_signal():
+        controller.reload()
+        return GLib.SOURCE_CONTINUE
+
+    def stop():
+        loop.quit()
+        return GLib.SOURCE_CONTINUE
+
+    def bus_acquired(connection, name):
+        nonlocal registration
+        node = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+        registration = connection.register_object(
+            OBJECT_PATH, node.interfaces[0], method_call, None, None)
+        if registration is None:
+            stop_with_error("could not register the D-Bus object")
+            return
+        log(f"registered {OBJECT_PATH}")
+
+    def name_acquired(_connection, name):
+        nonlocal owned
+        owned = True
+        log(f"owning {name} on the system bus")
+
+    def name_lost(_connection, name):
+        stop_with_error(
+            f"cannot own {name} on the system bus (check D-Bus policy)")
+
+    def stop_with_error(message):
+        nonlocal status
+        log(f"error: {message}")
+        status = 1
+        loop.quit()
+
+    source_ids = []
+    source_ids.append(GLib.unix_signal_add(
+        GLib.PRIORITY_DEFAULT, signal.SIGHUP, reload_signal))
+    source_ids.append(GLib.unix_signal_add(
+        GLib.PRIORITY_DEFAULT, signal.SIGTERM, stop))
+    source_ids.append(GLib.unix_signal_add(
+        GLib.PRIORITY_DEFAULT, signal.SIGINT, stop))
+    owner_id = Gio.bus_own_name(
+        Gio.BusType.SYSTEM, BUS_NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+        bus_acquired, name_acquired, name_lost)
+    try:
+        loop.run()
+    finally:
+        for source_id in source_ids:
+            GLib.source_remove(source_id)
+        if owner_id is not None:
+            Gio.bus_unown_name(owner_id)
+        if registration is not None:
+            # The connection is closed by the process exiting; nothing else
+            # owns the object once the main loop has stopped.
+            registration = None
+        if owned:
+            controller.restore_defaults()
+    return status
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH,
+                        help="configuration file (default: %(default)s)")
+    parser.add_argument("--debugfs", type=Path, default=DEFAULT_DEBUGFS,
+                        help="charge manager debugfs directory (default: %(default)s)")
+    parser.add_argument("--power-supply", type=Path, default=DEFAULT_POWER_SUPPLY,
+                        help="power_supply directory (default: %(default)s)")
+    parser.add_argument("--status", action="store_true",
+                        help="print the current status as JSON and exit")
+    parser.add_argument("--apply", action="store_true",
+                        help="read the config file, apply it once and exit")
+    args = parser.parse_args()
+
+    kernel = KernelControl(args.debugfs, args.power_supply)
+    controller = ChargeController(args.config, kernel)
+
+    if args.status:
+        controller.load_config()
+        status = controller.status()
+        print(json.dumps(status, indent=2, sort_keys=True))
+        return 0 if status["kernel_available"] else 1
+    if args.apply:
+        if not controller.load_config():
+            return 1
+        return 0 if controller.apply_kernel() else 1
+
+    controller.initial_load()
+    return serve(controller)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

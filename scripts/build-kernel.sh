@@ -128,7 +128,9 @@ verify_patch_assertions() {
     inside && /snd_soc_component_set_sysclk\(codec_dai->component/ { clk = 1 }
     END { exit((loops == 1 && cmap && clk) ? 0 : 1) }
   ' "$src/sound/soc/qcom/sm8250.c" || { log "WARN: TERTIARY_TDM_RX_0 断言失败（音频补丁错位或缺失）"; return 1; }
-  grep -q '^static int right_slot = 2;$' "$src/sound/soc/qcom/sm8250.c" || { log "WARN: right_slot 默认值不是 2"; return 1; }
+  grep -q '^static int right_slot = 1;$' "$src/sound/soc/qcom/sm8250.c" || { log "WARN: right_slot 默认值不是 1（新版 0001 以 DT sound-name-prefix 判别声道）"; return 1; }
+  # 新版 0001 以 DT sound-name-prefix 判别左右声道，缺失该逻辑会导致八扬声器全放左声道。
+  grep -q 'sound-name-prefix' "$src/sound/soc/qcom/sm8250.c" || { log "WARN: 0001 未注入 sound-name-prefix 声道判别"; return 1; }
   return 0
 }
 
@@ -146,7 +148,7 @@ apply_patches_inner() {
   done
   log "patches: applied=$applied already-present=$skipped"
   verify_patch_assertions "$SRC_DIR" || return 1
-  log "audio patch placement verified (right_slot=2)"
+  log "audio patch placement verified (right_slot=1)"
 }
 
 apply_patches() {
@@ -201,6 +203,21 @@ configure() {
   grep -qx 'CONFIG_SOFTLOCKUP_DETECTOR=y' "$OBJ_DIR/.config" || die "CONFIG_SOFTLOCKUP_DETECTOR 不是 =y（软锁死检测，见 vendor/kernel/fragments/92-debug-observability.config）"
   grep -qx 'CONFIG_HARDLOCKUP_DETECTOR=y' "$OBJ_DIR/.config" || die "CONFIG_HARDLOCKUP_DETECTOR 不是 =y（硬锁死检测，见 vendor/kernel/fragments/92-debug-observability.config）"
   grep -qx 'CONFIG_ARM64_PSEUDO_NMI=y' "$OBJ_DIR/.config" || die "CONFIG_ARM64_PSEUDO_NMI 不是 =y（伪 NMI 回溯，见 vendor/kernel/fragments/92-debug-observability.config）"
+  # 充电快充安全（0013-0016/0034，见 vendor/kernel/fragments/93-charging-fast.config）：
+  grep -qx 'CONFIG_DUAL_FUEL_GAUGE=y' "$OBJ_DIR/.config" || die "CONFIG_DUAL_FUEL_GAUGE 不是 =y（双电池电量计，见 93-charging-fast.config）"
+  grep -qx 'CONFIG_CHARGER_SC8551=y' "$OBJ_DIR/.config" || die "CONFIG_CHARGER_SC8551 不是 =y（SC8551 快充，见 93-charging-fast.config）"
+  grep -qx 'CONFIG_CHARGER_SC8551_CP_MANAGER=y' "$OBJ_DIR/.config" || die "CONFIG_CHARGER_SC8551_CP_MANAGER 不是 =y（充电泵管理，见 93-charging-fast.config + 补丁 0013）"
+  # 指纹（0022-0025，见 vendor/kernel/fragments/94-fingerprint-fpc.config）：
+  # 注意 94 需翻转 base config 的 QCOM_TZMEM_MODE_GENERIC → SHMBRIDGE。
+  grep -qx 'CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE=y' "$OBJ_DIR/.config" || die "CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE 不是 =y（指纹 QSEE 共享内存，见 94-fingerprint-fpc.config）"
+  grep -qx 'CONFIG_TEE_QSEECOM=y' "$OBJ_DIR/.config" || die "CONFIG_TEE_QSEECOM 不是 =y（QSEE 通信，见 94-fingerprint-fpc.config + 补丁 0022）"
+  grep -qx 'CONFIG_FPC_QSEE_HW=y' "$OBJ_DIR/.config" || die "CONFIG_FPC_QSEE_HW 不是 =y（FPC 指纹，见 94-fingerprint-fpc.config + 补丁 0025）"
+  # GPS（0026-0027，见 vendor/kernel/fragments/96-gps-airoha.config）：
+  grep -qx 'CONFIG_AIROHA_GPS=y' "$OBJ_DIR/.config" || die "CONFIG_AIROHA_GPS 不是 =y（AG3335 GNSS，见 96-gps-airoha.config + 补丁 0026）"
+  # 相机 VCM CN3927E（0031/0032，见 vendor/kernel/fragments/91-camera-support.config）：
+  grep -qx 'CONFIG_VIDEO_DW9768=m' "$OBJ_DIR/.config" || die "CONFIG_VIDEO_DW9768 不是 =m（CN3927E VCM，见 91-camera-support.config）"
+  # ThinLTO（0031-0034 优化基础，见 vendor/kernel/fragments/95-elish-thinlto.config）：
+  grep -qx 'CONFIG_LTO_CLANG_THIN=y' "$OBJ_DIR/.config" || die "CONFIG_LTO_CLANG_THIN 不是 =y（ThinLTO，见 95-elish-thinlto.config）"
   log "config ready: $(grep -c '=y$' "$OBJ_DIR/.config") =y symbols, EXT4=y, EFI_STUB=$(grep -c '^CONFIG_EFI_STUB=y$' "$OBJ_DIR/.config")"
 }
 
@@ -235,9 +252,11 @@ collect() {
   install -m0644 "$OBJ_DIR/arch/arm64/boot/Image"     "$OUT_DIR/Image"
   install -m0644 "$OBJ_DIR/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-csot.dtb" "$OUT_DIR/dtbs/qcom/"
   install -m0644 "$OBJ_DIR/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-boe.dtb"  "$OUT_DIR/dtbs/qcom/"
+  install -m0644 "$OBJ_DIR/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-csot-fpc.dtb" "$OUT_DIR/dtbs/qcom/"
+  install -m0644 "$OBJ_DIR/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-boe-fpc.dtb"  "$OUT_DIR/dtbs/qcom/"
   install -m0644 "$OBJ_DIR/.config" "$OUT_DIR/config-fedora"
-  ( cd "$OUT_DIR" && sha256sum Image Image.gz dtbs/qcom/sm8250-xiaomi-elish-csot.dtb dtbs/qcom/sm8250-xiaomi-elish-boe.dtb modules.tar.zst > SHA256SUMS )
-  log "collect done: Image $(stat -c%s "$OUT_DIR/Image") bytes, dtb csot $(stat -c%s "$OUT_DIR/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb") bytes"
+  ( cd "$OUT_DIR" && sha256sum Image Image.gz dtbs/qcom/sm8250-xiaomi-elish-csot.dtb dtbs/qcom/sm8250-xiaomi-elish-boe.dtb dtbs/qcom/sm8250-xiaomi-elish-csot-fpc.dtb dtbs/qcom/sm8250-xiaomi-elish-boe-fpc.dtb modules.tar.zst > SHA256SUMS )
+  log "collect done: Image $(stat -c%s "$OUT_DIR/Image") bytes, dtb csot $(stat -c%s "$OUT_DIR/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb") bytes, 4 dtbs total"
 }
 
 main() {

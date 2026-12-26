@@ -1,0 +1,682 @@
+#!/usr/bin/python3
+"""Display Color: GTK4/Libadwaita controller for elish-display-color.
+
+Controls stock HyperOS 1 ICC color calibration modes, HDR (BT.2100 PQ with
+500 cd/m^2 P3 hardware tone-mapping on GNOME, or sRGB tone-mapping on Denial),
+Eye Care / Night Light (4000-7000 K), NT36523 panel CABC, and Denial PaperMode
+via the elish-display-color CLI.
+
+The interface follows the session language (Chinese or English) and accepts
+ELISH_DISPLAY_COLOR_LANG=zh|en as an explicit override.
+
+SPDX-License-Identifier: GPL-2.0-only
+"""
+
+from __future__ import annotations
+
+import locale
+import os
+import re
+import subprocess
+import sys
+
+APP_ID = "org.elish.DisplayColor"
+CLI_BIN = os.environ.get("ELISH_DISPLAY_CLI", "elish-display-color")
+TEMP_MIN = 4000
+TEMP_MAX = 7000
+
+COLOR_MODES = ("original", "vivid", "p3", "warm", "cold", "off")
+EYECARE_PRESETS = ("low", "medium", "high", "custom")
+CABC_MODES = ("off", "ui", "still", "moving")
+PAPER_MODES = ("off", "color", "bw")
+
+
+def detect_language() -> str:
+    override = os.environ.get("ELISH_DISPLAY_COLOR_LANG", "").strip().lower()
+    if override.startswith("zh"):
+        return "zh"
+    if override.startswith("en"):
+        return "en"
+    for key in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
+        value = os.environ.get(key, "")
+        for part in value.split(":"):
+            part = part.strip().lower()
+            if part.startswith("zh"):
+                return "zh"
+            if part.startswith("en"):
+                return "en"
+    try:
+        selected = locale.getlocale()[0] or ""
+    except (TypeError, ValueError):
+        selected = ""
+    return "zh" if selected.lower().startswith("zh") else "en"
+
+
+LANGUAGE = detect_language()
+
+TRANSLATIONS = {
+    "en": {},
+    "zh": {
+        "Display Color": "屏幕色彩",
+        "Refresh": "刷新",
+        "Reload current display color state": "重新读取当前屏幕色彩状态",
+        "Reset": "恢复原厂",
+        "Restore stock original sRGB, disable HDR, Eye Care, and CABC": "恢复原厂 sRGB 校准，关闭 HDR、护眼和 CABC",
+        "Hardware & Session": "硬件与会话",
+        "Panel": "屏幕面板",
+        "BOE NT36523": "京东方 (BOE) NT36523",
+        "CSOT NT36523": "华星光电 (CSOT) NT36523",
+        "Unknown": "未知",
+        "Active Backend": "当前后端",
+        "GNOME (colord + Night Light)": "GNOME（colord + 夜览）",
+        "Denial (denialctl)": "Denial（denialctl）",
+        "Color Mode": "色彩模式",
+        "Factory HyperOS 1 ICC profiles matched to your panel vendor.": "根据屏幕厂商自动匹配澎湃 OS 1 原厂 ICC 校色配置。",
+        "Original sRGB": "原色 sRGB",
+        "Factory hal_srgb calibration with D65 white point": "原厂 hal_srgb 色彩校准与 D65 白点",
+        "Vivid": "生动",
+        "Factory smart_MC wide gamut with native panel white": "原厂 smart_MC 广色域与面板原生白点",
+        "Display P3": "Display P3",
+        "Factory hal_dcip3 wide-gamut calibration with D65 white": "原厂 hal_dcip3 广色域校准与 D65 白点",
+        "Warm": "暖色",
+        "Stock sRGB with warm white-point ratio (255/217/209)": "原厂 sRGB 叠加暖色白点比例 (255/217/209)",
+        "Cold": "冷色",
+        "Stock vivid gamut with cool white-point ratio (230/222/255)": "原厂生动色域叠加冷色白点比例 (230/222/255)",
+        "Off (uncalibrated)": "关闭校色",
+        "Disable display color profile on DSI-1": "关闭 DSI-1 上的 ICC 校色配置",
+        "HDR": "HDR 显示",
+        "HDR Mode (BT.2100 PQ)": "HDR 模式（BT.2100 PQ）",
+        "GNOME: hardware 500 cd/m² P3 tone-map (hdr_curve=4)": "GNOME：硬件 500 cd/m² P3 色调映射（hdr_curve=4）",
+        "Denial: sRGB tone-mapped HDR output (203 nit white)": "Denial：sRGB 色调映射 HDR 输出（203 nit 白点）",
+        "Eye Care / Night Light": "护眼模式 / 夜览",
+        "Warm color temperature range matches stock eyeCare (4000–7000 K).": "色温范围与原厂 eyeCare 一致（4000–7000 K）。",
+        "Enable Eye Care": "启用护眼模式",
+        "GNOME Night Light or Denial stock eyeCare 3D LUT": "GNOME 夜览或 Denial 原厂 eyeCare 3D LUT",
+        "Preset": "预设强度",
+        "Low (5500 K)": "低 (5500 K)",
+        "Medium (4700 K)": "中 (4700 K)",
+        "High (4000 K)": "高 (4000 K)",
+        "Custom": "自定义",
+        "Color Temperature": "色温",
+        "Panel CABC": "面板动态背光 (CABC)",
+        "NT36523 hardware content-adaptive backlight control.": "NT36523 面板硬件内容自适应背光控制。",
+        "CABC Mode": "CABC 模式",
+        "Requires kernel patch 0029 and video group permission": "需要内核补丁 0029 与 video 用户组权限",
+        "Unavailable (cabc_mode sysfs node not found)": "不可用（未找到 cabc_mode sysfs 节点）",
+        "Off": "关闭",
+        "UI": "界面 (UI)",
+        "Still Image": "静态图像",
+        "Moving Video": "动态视频",
+        "Paper Reading Mode": "纸质护眼模式",
+        "Factory PaperMode 3D LUT (available on Denial backend only).": "原厂 PaperMode 3D LUT（仅 Denial 后端可用）。",
+        "Paper Mode": "纸质模式",
+        "Color Paper": "彩色纸质",
+        "Black & White": "黑白纸质",
+        "Refreshed": "已刷新状态",
+        "Restored stock defaults": "已恢复原厂默认设置",
+        "Command failed": "命令执行失败",
+        "Applied": "已应用",
+    },
+}
+
+
+def tr(text: str) -> str:
+    return TRANSLATIONS.get(LANGUAGE, {}).get(text, text)
+
+
+def normalize_temp(val: int | float) -> int:
+    return max(TEMP_MIN, min(TEMP_MAX, int(round(val))))
+
+
+def temp_to_eyecare_preset(temp: int) -> str:
+    t = normalize_temp(temp)
+    if t == 5500:
+        return "low"
+    if t == 4700:
+        return "medium"
+    if t == 4000:
+        return "high"
+    return "custom"
+
+
+def parse_status_output(text: str) -> dict:
+    state: dict = {
+        "panel": "unknown",
+        "backend": "colord",
+        "saved_mode": "original",
+        "night_light_enabled": False,
+        "night_light_temp": 4700,
+        "cabc_mode": "unavailable",
+        "cabc_available": False,
+        "hdr_enabled": False,
+    }
+    in_hdr = False
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            continue
+        if in_hdr and (raw_line.startswith(" ") or raw_line.startswith("\t")):
+            hdr_line = raw_line.strip()
+            if re.search(
+                r"(?<![a-zA-Z0-9-])color-mode\s*(?::|⇒|=>)\s*bt2100\b",
+                hdr_line,
+                re.IGNORECASE,
+            ):
+                state["hdr_enabled"] = True
+            elif re.search(r"\bHDR:\s+\S+\s+on\b", hdr_line, re.IGNORECASE):
+                state["hdr_enabled"] = True
+            continue
+        in_hdr = False
+        line = raw_line.strip()
+        if line == "hdr:":
+            in_hdr = True
+        elif line.startswith("panel:"):
+            val = line.split(":", 1)[1].strip().lower()
+            state["panel"] = val if val in ("boe", "csot") else "unknown"
+        elif line.startswith("backend:"):
+            val = line.split(":", 1)[1].strip().lower()
+            state["backend"] = "denial" if val == "denial" else "colord"
+        elif line.startswith("saved_mode:"):
+            val = line.split(":", 1)[1].strip().lower()
+            if val == "original-srgb":
+                val = "original"
+            state["saved_mode"] = val if val in COLOR_MODES else "original"
+        elif line.startswith("night_light:"):
+            m_en = re.search(r"enabled=(true|false)", line, re.IGNORECASE)
+            if m_en:
+                state["night_light_enabled"] = m_en.group(1).lower() == "true"
+            m_tmp = re.search(r"temperature=(?:uint32\s+)?(\d+)", line)
+            if m_tmp:
+                state["night_light_temp"] = normalize_temp(int(m_tmp.group(1)))
+        elif line.startswith("cabc_mode:"):
+            val = line.split(":", 1)[1].strip().split()[0].lower()
+            if val in CABC_MODES:
+                state["cabc_mode"] = val
+                state["cabc_available"] = True
+            else:
+                state["cabc_mode"] = "unavailable"
+                state["cabc_available"] = False
+    return state
+
+
+def build_cli_cmd(action: str, value: str | int | None = None) -> list[str]:
+    cmd = [CLI_BIN, action]
+    if action == "status":
+        return cmd
+    if action == "mode":
+        if value not in COLOR_MODES:
+            raise ValueError(f"invalid color mode: {value}")
+        cmd.append(str(value))
+        return cmd
+    if action == "hdr":
+        if value not in ("on", "on-pq", "off", "status"):
+            raise ValueError(f"invalid hdr value: {value}")
+        cmd.append(str(value))
+        return cmd
+    if action == "eyecare":
+        if isinstance(value, int):
+            cmd.extend(["custom", str(normalize_temp(value))])
+            return cmd
+        if value in ("off", "low", "medium", "high"):
+            cmd.append(str(value))
+            return cmd
+        if isinstance(value, str) and value.startswith("custom:"):
+            temp = normalize_temp(int(value.split(":", 1)[1]))
+            cmd.extend(["custom", str(temp)])
+            return cmd
+        raise ValueError(f"invalid eyecare value: {value}")
+    if action == "cabc":
+        if value not in CABC_MODES:
+            raise ValueError(f"invalid cabc mode: {value}")
+        cmd.append(str(value))
+        return cmd
+    if action == "paper":
+        if value not in PAPER_MODES:
+            raise ValueError(f"invalid paper mode: {value}")
+        cmd.append(str(value))
+        return cmd
+    raise ValueError(f"unknown action: {action}")
+
+
+def run_cli(cmd: list[str], timeout: int = 15) -> tuple[bool, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if res.returncode == 0:
+        return True, res.stdout
+    err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+    return False, err
+
+
+def run_gui(argv: list[str]) -> int:
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, GLib, Gtk
+
+    class DisplayColorWindow(Adw.ApplicationWindow):
+        def __init__(self, app: Adw.Application) -> None:
+            super().__init__(application=app, title=tr("Display Color"))
+            self.set_default_size(620, 700)
+
+            self._updating_ui = False
+            self._eyecare_timer_id: int | None = None
+            self._state = parse_status_output("")
+
+            self.toast_overlay = Adw.ToastOverlay()
+            self.set_content(self.toast_overlay)
+
+            toolbar_view = Adw.ToolbarView()
+            self.toast_overlay.set_child(toolbar_view)
+
+            header = Adw.HeaderBar()
+            refresh_btn = Gtk.Button(label=tr("Refresh"))
+            refresh_btn.set_tooltip_text(tr("Reload current display color state"))
+            refresh_btn.connect("clicked", self._on_refresh_clicked)
+            header.pack_start(refresh_btn)
+
+            reset_btn = Gtk.Button(label=tr("Reset"))
+            reset_btn.set_tooltip_text(
+                tr("Restore stock original sRGB, disable HDR, Eye Care, and CABC")
+            )
+            reset_btn.connect("clicked", self._on_reset_clicked)
+            header.pack_end(reset_btn)
+            toolbar_view.add_top_bar(header)
+
+            page = Adw.PreferencesPage()
+            toolbar_view.set_content(page)
+
+            # Group 1: Hardware & Session Status
+            info_group = Adw.PreferencesGroup(title=tr("Hardware & Session"))
+            page.add(info_group)
+
+            self.panel_row = Adw.ActionRow(title=tr("Panel"))
+            self.panel_val = Gtk.Label(label=tr("Unknown"))
+            self.panel_val.add_css_class("dim-label")
+            self.panel_row.add_suffix(self.panel_val)
+            info_group.add(self.panel_row)
+
+            self.backend_row = Adw.ActionRow(title=tr("Active Backend"))
+            self.backend_val = Gtk.Label(label=tr("GNOME (colord + Night Light)"))
+            self.backend_val.add_css_class("dim-label")
+            self.backend_row.add_suffix(self.backend_val)
+            info_group.add(self.backend_row)
+
+            # Group 2: Color Mode (radio rows)
+            mode_group = Adw.PreferencesGroup(
+                title=tr("Color Mode"),
+                description=tr(
+                    "Factory HyperOS 1 ICC profiles matched to your panel vendor."
+                ),
+            )
+            page.add(mode_group)
+
+            mode_meta = (
+                (
+                    "original",
+                    tr("Original sRGB"),
+                    tr("Factory hal_srgb calibration with D65 white point"),
+                ),
+                (
+                    "vivid",
+                    tr("Vivid"),
+                    tr("Factory smart_MC wide gamut with native panel white"),
+                ),
+                (
+                    "p3",
+                    tr("Display P3"),
+                    tr("Factory hal_dcip3 wide-gamut calibration with D65 white"),
+                ),
+                (
+                    "warm",
+                    tr("Warm"),
+                    tr("Stock sRGB with warm white-point ratio (255/217/209)"),
+                ),
+                (
+                    "cold",
+                    tr("Cold"),
+                    tr("Stock vivid gamut with cool white-point ratio (230/222/255)"),
+                ),
+                (
+                    "off",
+                    tr("Off (uncalibrated)"),
+                    tr("Disable display color profile on DSI-1"),
+                ),
+            )
+            self.mode_buttons: dict[str, Gtk.CheckButton] = {}
+            group_leader: Gtk.CheckButton | None = None
+            for mode_key, title, subtitle in mode_meta:
+                row = Adw.ActionRow(title=title, subtitle=subtitle)
+                btn = Gtk.CheckButton()
+                btn.set_valign(Gtk.Align.CENTER)
+                if group_leader is None:
+                    group_leader = btn
+                else:
+                    btn.set_group(group_leader)
+                btn.connect("toggled", self._on_mode_toggled, mode_key)
+                row.add_prefix(btn)
+                row.set_activatable_widget(btn)
+                mode_group.add(row)
+                self.mode_buttons[mode_key] = btn
+
+            # Group 3: HDR
+            hdr_group = Adw.PreferencesGroup(title=tr("HDR"))
+            page.add(hdr_group)
+
+            self.hdr_row = Adw.SwitchRow(
+                title=tr("HDR Mode (BT.2100 PQ)"),
+                subtitle=tr("GNOME: hardware 500 cd/m² P3 tone-map (hdr_curve=4)"),
+            )
+            self.hdr_row.connect("notify::active", self._on_hdr_toggled)
+            hdr_group.add(self.hdr_row)
+
+            # Group 4: Eye Care / Night Light
+            eyecare_group = Adw.PreferencesGroup(
+                title=tr("Eye Care / Night Light"),
+                description=tr(
+                    "Warm color temperature range matches stock eyeCare (4000–7000 K)."
+                ),
+            )
+            page.add(eyecare_group)
+
+            self.eyecare_switch = Adw.SwitchRow(
+                title=tr("Enable Eye Care"),
+                subtitle=tr("GNOME Night Light or Denial stock eyeCare 3D LUT"),
+            )
+            self.eyecare_switch.connect("notify::active", self._on_eyecare_toggled)
+            eyecare_group.add(self.eyecare_switch)
+
+            preset_labels = Gtk.StringList.new(
+                [
+                    tr("Low (5500 K)"),
+                    tr("Medium (4700 K)"),
+                    tr("High (4000 K)"),
+                    tr("Custom"),
+                ]
+            )
+            self.eyecare_combo = Adw.ComboRow(
+                title=tr("Preset"),
+                model=preset_labels,
+            )
+            self.eyecare_combo.connect("notify::selected", self._on_eyecare_preset)
+            eyecare_group.add(self.eyecare_combo)
+
+            temp_row = Adw.ActionRow(title=tr("Color Temperature"))
+            self.temp_val = Gtk.Label(label="4700 K")
+            self.temp_val.set_width_chars(7)
+            self.temp_val.set_xalign(1.0)
+            self.temp_val.add_css_class("monospace")
+
+            self.temp_scale = Gtk.Scale.new_with_range(
+                Gtk.Orientation.HORIZONTAL, TEMP_MIN, TEMP_MAX, 100
+            )
+            self.temp_scale.set_draw_value(False)
+            self.temp_scale.set_hexpand(True)
+            self.temp_scale.set_size_request(200, -1)
+            self.temp_scale.set_value(4700)
+            self.temp_scale.connect("value-changed", self._on_temp_changed)
+
+            temp_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            temp_box.set_valign(Gtk.Align.CENTER)
+            temp_box.append(self.temp_scale)
+            temp_box.append(self.temp_val)
+            temp_row.add_suffix(temp_box)
+            eyecare_group.add(temp_row)
+
+            # Group 5: Panel CABC
+            cabc_group = Adw.PreferencesGroup(
+                title=tr("Panel CABC"),
+                description=tr("NT36523 hardware content-adaptive backlight control."),
+            )
+            page.add(cabc_group)
+
+            cabc_labels = Gtk.StringList.new(
+                [tr("Off"), tr("UI"), tr("Still Image"), tr("Moving Video")]
+            )
+            self.cabc_combo = Adw.ComboRow(
+                title=tr("CABC Mode"),
+                subtitle=tr("Requires kernel patch 0029 and video group permission"),
+                model=cabc_labels,
+            )
+            self.cabc_combo.connect("notify::selected", self._on_cabc_selected)
+            cabc_group.add(self.cabc_combo)
+
+            # Group 6: Paper Mode (Denial only)
+            self.paper_group = Adw.PreferencesGroup(
+                title=tr("Paper Reading Mode"),
+                description=tr(
+                    "Factory PaperMode 3D LUT (available on Denial backend only)."
+                ),
+            )
+            page.add(self.paper_group)
+
+            paper_labels = Gtk.StringList.new(
+                [tr("Off"), tr("Color Paper"), tr("Black & White")]
+            )
+            self.paper_combo = Adw.ComboRow(
+                title=tr("Paper Mode"),
+                model=paper_labels,
+            )
+            self.paper_combo.connect("notify::selected", self._on_paper_selected)
+            self.paper_group.add(self.paper_combo)
+
+            self._refresh_state(show_toast=False)
+
+        def _toast(self, message: str) -> None:
+            self.toast_overlay.add_toast(Adw.Toast(title=message))
+
+        def _exec_and_notify(self, cmd: list[str], label: str) -> bool:
+            ok, out = run_cli(cmd)
+            if ok:
+                self._toast(f"{tr('Applied')}: {label}")
+            else:
+                self._toast(f"{tr('Command failed')}: {out}")
+            return ok
+
+        def _refresh_state(self, show_toast: bool = False) -> None:
+            ok, out = run_cli(build_cli_cmd("status"))
+            if ok:
+                self._state = parse_status_output(out)
+            else:
+                self._toast(f"{tr('Command failed')}: {out}")
+            self._sync_widgets()
+            if show_toast and ok:
+                self._toast(tr("Refreshed"))
+
+        def _sync_widgets(self) -> None:
+            self._updating_ui = True
+            try:
+                panel = self._state["panel"]
+                if panel == "boe":
+                    self.panel_val.set_label(tr("BOE NT36523"))
+                elif panel == "csot":
+                    self.panel_val.set_label(tr("CSOT NT36523"))
+                else:
+                    self.panel_val.set_label(tr("Unknown"))
+
+                is_denial = self._state["backend"] == "denial"
+                self.backend_val.set_label(
+                    tr("Denial (denialctl)")
+                    if is_denial
+                    else tr("GNOME (colord + Night Light)")
+                )
+                self.hdr_row.set_subtitle(
+                    tr("Denial: sRGB tone-mapped HDR output (203 nit white)")
+                    if is_denial
+                    else tr("GNOME: hardware 500 cd/m² P3 tone-map (hdr_curve=4)")
+                )
+                self.paper_group.set_visible(is_denial)
+
+                mode = self._state["saved_mode"]
+                if mode in self.mode_buttons:
+                    self.mode_buttons[mode].set_active(True)
+
+                self.hdr_row.set_active(bool(self._state["hdr_enabled"]))
+
+                nl_en = bool(self._state["night_light_enabled"])
+                nl_temp = normalize_temp(self._state["night_light_temp"])
+                self.eyecare_switch.set_active(nl_en)
+                self.temp_scale.set_value(nl_temp)
+                self.temp_val.set_label(f"{nl_temp} K")
+                preset = temp_to_eyecare_preset(nl_temp)
+                self.eyecare_combo.set_selected(EYECARE_PRESETS.index(preset))
+                self.eyecare_combo.set_sensitive(nl_en)
+                self.temp_scale.set_sensitive(nl_en)
+
+                cabc_avail = bool(self._state["cabc_available"])
+                self.cabc_combo.set_sensitive(cabc_avail)
+                if cabc_avail:
+                    self.cabc_combo.set_subtitle(
+                        tr("Requires kernel patch 0029 and video group permission")
+                    )
+                    cabc_mode = self._state["cabc_mode"]
+                    if cabc_mode in CABC_MODES:
+                        self.cabc_combo.set_selected(CABC_MODES.index(cabc_mode))
+                else:
+                    self.cabc_combo.set_subtitle(
+                        tr("Unavailable (cabc_mode sysfs node not found)")
+                    )
+            finally:
+                self._updating_ui = False
+
+        def _on_refresh_clicked(self, _btn: Gtk.Button) -> None:
+            self._refresh_state(show_toast=True)
+
+        def _on_reset_clicked(self, _btn: Gtk.Button) -> None:
+            if self._eyecare_timer_id is not None:
+                GLib.source_remove(self._eyecare_timer_id)
+                self._eyecare_timer_id = None
+            ok = True
+            ok = run_cli(build_cli_cmd("mode", "original"))[0] and ok
+            ok = run_cli(build_cli_cmd("hdr", "off"))[0] and ok
+            ok = run_cli(build_cli_cmd("eyecare", "off"))[0] and ok
+            if self._state["cabc_available"]:
+                ok = run_cli(build_cli_cmd("cabc", "off"))[0] and ok
+            if self._state["backend"] == "denial":
+                ok = run_cli(build_cli_cmd("paper", "off"))[0] and ok
+            self._refresh_state(show_toast=False)
+            self._toast(tr("Restored stock defaults") if ok else tr("Command failed"))
+
+        def _on_mode_toggled(self, btn: Gtk.CheckButton, mode_key: str) -> None:
+            if self._updating_ui or not btn.get_active():
+                return
+            if self._exec_and_notify(build_cli_cmd("mode", mode_key), mode_key):
+                self._state["saved_mode"] = mode_key
+
+        def _on_hdr_toggled(self, row: Adw.SwitchRow, _pspec: object) -> None:
+            if self._updating_ui:
+                return
+            val = "on" if row.get_active() else "off"
+            if self._exec_and_notify(build_cli_cmd("hdr", val), f"HDR {val}"):
+                self._state["hdr_enabled"] = row.get_active()
+            else:
+                self._updating_ui = True
+                row.set_active(bool(self._state["hdr_enabled"]))
+                self._updating_ui = False
+
+        def _on_eyecare_toggled(self, row: Adw.SwitchRow, _pspec: object) -> None:
+            if self._updating_ui:
+                return
+            if self._eyecare_timer_id is not None:
+                GLib.source_remove(self._eyecare_timer_id)
+                self._eyecare_timer_id = None
+            enabled = row.get_active()
+            self.eyecare_combo.set_sensitive(enabled)
+            self.temp_scale.set_sensitive(enabled)
+            if enabled:
+                temp = normalize_temp(self.temp_scale.get_value())
+                preset = temp_to_eyecare_preset(temp)
+                cmd = (
+                    build_cli_cmd("eyecare", preset)
+                    if preset != "custom"
+                    else build_cli_cmd("eyecare", temp)
+                )
+                label = f"{temp} K"
+            else:
+                cmd = build_cli_cmd("eyecare", "off")
+                label = tr("Off")
+            if self._exec_and_notify(cmd, label):
+                self._state["night_light_enabled"] = enabled
+
+        def _on_eyecare_preset(self, row: Adw.ComboRow, _pspec: object) -> None:
+            if self._updating_ui or not self.eyecare_switch.get_active():
+                return
+            idx = row.get_selected()
+            if idx >= len(EYECARE_PRESETS):
+                return
+            preset = EYECARE_PRESETS[idx]
+            preset_temps = {"low": 5500, "medium": 4700, "high": 4000}
+            if preset in preset_temps:
+                temp = preset_temps[preset]
+                self._updating_ui = True
+                self.temp_scale.set_value(temp)
+                self.temp_val.set_label(f"{temp} K")
+                self._updating_ui = False
+                self._exec_and_notify(build_cli_cmd("eyecare", preset), f"{temp} K")
+                self._state["night_light_temp"] = temp
+
+        def _on_temp_changed(self, scale: Gtk.Scale) -> None:
+            temp = normalize_temp(scale.get_value())
+            self.temp_val.set_label(f"{temp} K")
+            if self._updating_ui or not self.eyecare_switch.get_active():
+                return
+            preset = temp_to_eyecare_preset(temp)
+            self._updating_ui = True
+            self.eyecare_combo.set_selected(EYECARE_PRESETS.index(preset))
+            self._updating_ui = False
+            if self._eyecare_timer_id is not None:
+                GLib.source_remove(self._eyecare_timer_id)
+            self._eyecare_timer_id = GLib.timeout_add(
+                150, self._apply_debounced_temp, temp
+            )
+
+        def _apply_debounced_temp(self, temp: int) -> bool:
+            self._eyecare_timer_id = None
+            if not self.eyecare_switch.get_active():
+                return False
+            self._exec_and_notify(build_cli_cmd("eyecare", temp), f"{temp} K")
+            self._state["night_light_temp"] = temp
+            return False
+
+        def _on_cabc_selected(self, row: Adw.ComboRow, _pspec: object) -> None:
+            if self._updating_ui or not self._state["cabc_available"]:
+                return
+            idx = row.get_selected()
+            if idx >= len(CABC_MODES):
+                return
+            mode = CABC_MODES[idx]
+            if self._exec_and_notify(build_cli_cmd("cabc", mode), f"CABC {mode}"):
+                self._state["cabc_mode"] = mode
+
+        def _on_paper_selected(self, row: Adw.ComboRow, _pspec: object) -> None:
+            if self._updating_ui or self._state["backend"] != "denial":
+                return
+            idx = row.get_selected()
+            if idx >= len(PAPER_MODES):
+                return
+            mode = PAPER_MODES[idx]
+            self._exec_and_notify(build_cli_cmd("paper", mode), f"Paper {mode}")
+
+    class DisplayColorApp(Adw.Application):
+        def __init__(self) -> None:
+            super().__init__(application_id=APP_ID)
+            self._win: DisplayColorWindow | None = None
+
+        def do_activate(self) -> None:
+            if self._win is None:
+                self._win = DisplayColorWindow(self)
+            self._win.present()
+
+    app = DisplayColorApp()
+    return app.run(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_gui(sys.argv))

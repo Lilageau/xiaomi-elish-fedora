@@ -1,0 +1,127 @@
+From: elish <elish@localhost>
+Subject: [PATCH] drm/panel: nt36523: add stock 60 Hz VFP mode and TDDI refresh sync
+
+Downstream Xiaomi k81 panel DTSIs (CSOT 35-02-0b and BOE 42-02-0a)
+both support dfps_immediate_porch_mode_vfp with <120 60 30>. Keep
+120 Hz at index 0 so it remains DRM_MODE_TYPE_PREFERRED, and append a
+60 Hz mode with identical pixel clock and VFP extended by vtotal_120
+(2758 lines, vtotal_60 = 5516).
+
+Also send Xiaomi's stock NT36523 TDDI refresh-rate command in
+nt36523_prepare() (Page 0x2A reg 0x23 = 0x0c for 60 Hz, 0x0d for 120 Hz)
+before returning to drm_panel_prepare() followers so in-cell touch stays
+synchronized with the active panel refresh rate.
+
+---
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36523.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+@@ -44,6 +44,7 @@
+ 
+ struct panel_info {
+ 	struct drm_panel panel;
++	struct drm_connector *connector;
+ 	struct mipi_dsi_device *dsi[2];
+ 	const struct panel_desc *desc;
+ 	enum drm_panel_orientation orientation;
+@@ -922,6 +923,17 @@
+ 		.vsync_end = 2560 + 26 + 4,
+ 		.vtotal = 2560 + 26 + 4 + 168,
+ 	},
++	{
++		.clock = DIV_ROUND_UP((1600 + 60 + 8 + 60) * (2560 + 26 + 4 + 168) * 120, 1000),
++		.hdisplay = 1600,
++		.hsync_start = 1600 + 60,
++		.hsync_end = 1600 + 60 + 8,
++		.htotal = 1600 + 60 + 8 + 60,
++		.vdisplay = 2560,
++		.vsync_start = 2560 + 26 + 2758,
++		.vsync_end = 2560 + 26 + 2758 + 4,
++		.vtotal = 2560 + 26 + 2758 + 4 + 168,
++	},
+ };
+ 
+ static const struct drm_display_mode elish_csot_modes[] = {
+@@ -936,6 +948,17 @@
+ 		.vsync_end = 2560 + 26 + 4,
+ 		.vtotal = 2560 + 26 + 4 + 168,
+ 	},
++	{
++		.clock = DIV_ROUND_UP((1600 + 200 + 40 + 52) * (2560 + 26 + 4 + 168) * 120, 1000),
++		.hdisplay = 1600,
++		.hsync_start = 1600 + 200,
++		.hsync_end = 1600 + 200 + 40,
++		.htotal = 1600 + 200 + 40 + 52,
++		.vdisplay = 2560,
++		.vsync_start = 2560 + 26 + 2758,
++		.vsync_end = 2560 + 26 + 2758 + 4,
++		.vtotal = 2560 + 26 + 2758 + 4 + 168,
++	},
+ };
+ 
+ static const struct drm_display_mode j606f_boe_modes[] = {
+@@ -1109,6 +1132,40 @@
+ 	.attrs = nt36523_cabc_attrs,
+ };
+ 
++static unsigned int nt36523_get_current_vrefresh(struct panel_info *pinfo)
++{
++	struct drm_connector *connector = pinfo->connector;
++	struct drm_crtc_state *crtc_state;
++
++	if (!connector || !connector->state || !connector->state->crtc)
++		return 120;
++	crtc_state = connector->state->crtc->state;
++	if (!crtc_state)
++		return 120;
++	return drm_mode_vrefresh(&crtc_state->mode);
++}
++
++static int nt36523_apply_refresh_locked(struct panel_info *pinfo,
++					unsigned int vrefresh)
++{
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
++	struct mipi_dsi_device *dsi0 = pinfo->dsi[0];
++	struct mipi_dsi_device *dsi1 = pinfo->dsi[1];
++	u8 reg23 = (vrefresh && vrefresh <= 65) ? 0x0c : 0x0d;
++
++	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xff, 0x2a);
++	if (reg23 == 0x0c)
++		mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x23, 0x0c);
++	else
++		mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x23, 0x0d);
++	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xff, 0x10);
++	if (!dsi_ctx.accum_err)
++		dev_info(pinfo->panel.dev,
++			 "nt36523: refresh %u Hz -> Page 0x2A reg 0x23=0x%02x\n",
++			 vrefresh, reg23);
++	return dsi_ctx.accum_err;
++}
++
+ static int nt36523_prepare(struct drm_panel *panel)
+ {
+ 	struct panel_info *pinfo = to_panel_info(panel);
+@@ -1131,6 +1188,15 @@
+ 
+ 	mutex_lock(&pinfo->mode_lock);
+ 	pinfo->prepared = true;
++	if (pinfo->desc->is_dual_dsi && pinfo->desc->has_cabc) {
++		unsigned int vrefresh = nt36523_get_current_vrefresh(pinfo);
++
++		ret = nt36523_apply_refresh_locked(pinfo, vrefresh);
++		if (ret)
++			dev_warn(panel->dev,
++				 "failed to apply %u Hz TDDI refresh cmd: %d\n",
++				 vrefresh, ret);
++	}
+ 	if (pinfo->desc->has_cabc && pinfo->cabc_mode != NT36523_CABC_OFF) {
+ 		ret = nt36523_apply_cabc_locked(pinfo, pinfo->cabc_mode);
+ 		if (ret)
+@@ -1196,6 +1262,8 @@
+ 	struct panel_info *pinfo = to_panel_info(panel);
+ 	int i;
+ 
++	pinfo->connector = connector;
++
+ 	for (i = 0; i < pinfo->desc->num_modes; i++) {
+ 		const struct drm_display_mode *m = &pinfo->desc->modes[i];
+ 		struct drm_display_mode *mode;

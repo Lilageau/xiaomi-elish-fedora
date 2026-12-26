@@ -1,0 +1,272 @@
+Subject: [PATCH] power: supply: elish: use simulated bypass for charge holds
+
+Instead of suspending the SMB5 input while paused or at the charge limit,
+keep SMB5 online and regulate its input current limit so the battery
+current stays near zero.  The device is then powered from the charger
+while the battery is neither charged nor drained (simulated bypass).
+
+When a user hold starts with a charger present, the manager stops the
+pumps, exits PPS, enables SMB5 at a conservative 500 mA input limit and
+then adjusts the ICL in 50 mA steps using the gauge current and measured
+VBUS.  The dead band is +/-100 mA, the adjustment is capped at 500 mA per
+1 s tick and the ICL range is 50 mA..3 A; if the system load exceeds the
+available input the battery supplements it.  A gauge failure, suspend and
+driver removal still suspend SMB5 input rather than run open-loop, and
+releasing the hold restores the normal 3 A SMB5 path and fast charge.
+Expose read-only charge_bypass and bypass_icl so the active mode is
+observable for verification.
+---
+--- a/drivers/power/supply/sc8551_cp_manager.c
++++ b/drivers/power/supply/sc8551_cp_manager.c
+@@ -30,6 +30,16 @@
+ #define QCOM_SMB5_ICL	3000000
+ /* SMB5 ICL while thermally locked out of the pumps (uA) */
+ #define QCOM_SMB5_ICL_THERMAL	1500000
++/* simulated bypass: SMB5 stays online and battery current is steered to ~0 */
++#define SC8551_CPM_BYPASS_START_UA	500000
++#define SC8551_CPM_BYPASS_MIN_UA	50000
++#define SC8551_CPM_BYPASS_MAX_UA	QCOM_SMB5_ICL
++#define SC8551_CPM_BYPASS_BAND_LOW_UA	-150000
++#define SC8551_CPM_BYPASS_BAND_HIGH_UA	50000
++#define SC8551_CPM_BYPASS_STEP_UA	50000
++#define SC8551_CPM_BYPASS_MAX_ADJ_UA	250000
++#define SC8551_CPM_BYPASS_WARMUP_TICKS	4
++#define SC8551_CPM_BYPASS_HOLDOFF_TICKS 2
+ 
+ /* closed-loop regulation */
+ #define SC8551_CPM_RES		2	/* 2:1 charge pump */
+@@ -112,6 +122,10 @@
+ 	bool charge_paused;
+ 	bool charge_held;
+ 	bool limit_hold;
++	bool bypass;
++	u32 bypass_icl_ua;
++	u32 bypass_warmup;
++	u32 bypass_holdoff;
+ 	u32 fault_count;
+ 	unsigned long last_req;
+ 	u32 no_ibus_ticks;
+@@ -232,16 +246,25 @@
+ 	return cpm->force || online == TCPM_PSY_PPS_ONLINE;
+ }
+ 
++static int sc8551_cpm_smb5_set_icl(struct sc8551_cpm *cpm, u32 icl_ua)
++{
++	union power_supply_propval p = {};
++
++	p.intval = icl_ua;
++
++	return power_supply_set_property(cpm->smb5_psy,
++					POWER_SUPPLY_PROP_CURRENT_MAX, &p);
++}
++
+ static int sc8551_cpm_smb5_sync(struct sc8551_cpm *cpm, bool on, u32 icl_ua)
+ {
+ 	union power_supply_propval p = {};
+ 	int ret;
+ 
+ 	if (on) {
+-		p.intval = icl_ua;
+-		power_supply_set_property(cpm->smb5_psy,
+-					  POWER_SUPPLY_PROP_CURRENT_MAX,
+-					  &p);
++		ret = sc8551_cpm_smb5_set_icl(cpm, icl_ua);
++		if (ret)
++			return ret;
+ 		p.intval = 1;
+ 		ret = power_supply_set_property(cpm->smb5_psy,
+ 						POWER_SUPPLY_PROP_STATUS, &p);
+@@ -386,12 +409,146 @@
+ 	cpm->lowp = false;
+ 	cpm->power_mw_smooth = 0;
+ 	cpm->no_ibus_ticks = 0;
++	cpm->bypass = false;
++	cpm->bypass_icl_ua = 0;
++	cpm->bypass_warmup = 0;
++	cpm->bypass_holdoff = 0;
+ 	cpm->target_fcc_ua = SC8551_CPM_FCC_START_UA;
+ }
+ 
++static u32 sc8551_cpm_bypass_next_icl(struct sc8551_cpm *cpm, int ibat_ua,
++				      int vbat_uv)
++{
++	u32 icl = cpm->bypass_icl_ua;
++	union power_supply_propval p = {};
++	s64 error_ua, delta_ua, next;
++	u32 steps;
++
++	if (power_supply_get_property(cpm->smb5_psy,
++				     POWER_SUPPLY_PROP_VOLTAGE_NOW, &p) ||
++	    p.intval <= 0)
++		p.intval = 5000000;
++
++	if (ibat_ua > SC8551_CPM_BYPASS_BAND_HIGH_UA)
++		error_ua = ibat_ua - SC8551_CPM_BYPASS_BAND_HIGH_UA;
++	else if (ibat_ua < SC8551_CPM_BYPASS_BAND_LOW_UA)
++		error_ua = ibat_ua - SC8551_CPM_BYPASS_BAND_LOW_UA;
++	else
++		return icl;
++
++	/* battery power error -> input current adjustment (90 % efficiency) */
++	delta_ua = error_ua * (s64)vbat_uv * 10 / ((s64)p.intval * 9);
++	if (delta_ua > SC8551_CPM_BYPASS_MAX_ADJ_UA)
++		delta_ua = SC8551_CPM_BYPASS_MAX_ADJ_UA;
++	else if (delta_ua < -SC8551_CPM_BYPASS_MAX_ADJ_UA)
++		delta_ua = -SC8551_CPM_BYPASS_MAX_ADJ_UA;
++	else if (delta_ua > 0)
++		delta_ua = max_t(s64, delta_ua, SC8551_CPM_BYPASS_STEP_UA);
++	else if (delta_ua < 0)
++		delta_ua = min_t(s64, delta_ua, -SC8551_CPM_BYPASS_STEP_UA);
++
++	next = (s64)icl - delta_ua;
++	if (next < SC8551_CPM_BYPASS_MIN_UA)
++		next = SC8551_CPM_BYPASS_MIN_UA;
++	if (next > SC8551_CPM_BYPASS_MAX_UA)
++		next = SC8551_CPM_BYPASS_MAX_UA;
++	steps = DIV_ROUND_CLOSEST((u32)(next - SC8551_CPM_BYPASS_MIN_UA),
++				  SC8551_CPM_BYPASS_STEP_UA);
++	next = SC8551_CPM_BYPASS_MIN_UA + (s64)steps * SC8551_CPM_BYPASS_STEP_UA;
++	if (next > SC8551_CPM_BYPASS_MAX_UA)
++		next = SC8551_CPM_BYPASS_MAX_UA;
++	return next;
++}
++
++static void sc8551_cpm_apply_bypass(struct sc8551_cpm *cpm, int online,
++				    int ibat_ua, int vbat_uv)
++{
++	int ret;
++
++	sc8551_cpm_pump_off(cpm);
++	cpm->charge_held = true;
++	cpm->lowp = false;
++	cpm->power_mw_smooth = 0;
++	cpm->no_ibus_ticks = 0;
++	cpm->target_fcc_ua = SC8551_CPM_FCC_START_UA;
++	if (online == TCPM_PSY_OFFLINE) {
++		cpm->pps_on = false;
++		cpm->pps_tried = false;
++		cpm->topoff = false;
++		if (!cpm->smb5_stopped) {
++			sc8551_cpm_smb5_sync(cpm, false, 0);
++			cpm->smb5_stopped = true;
++		}
++		cpm->bypass = false;
++		cpm->bypass_icl_ua = 0;
++		cpm->bypass_warmup = 0;
++		cpm->bypass_holdoff = 0;
++		return;
++	}
++
++	if (cpm->pps_on) {
++		if (!sc8551_cpm_tcpm_set(cpm, POWER_SUPPLY_PROP_ONLINE,
++					TCPM_PSY_FIXED_ONLINE))
++			cpm->pps_on = false;
++	}
++
++	if (!cpm->bypass) {
++		ret = sc8551_cpm_smb5_sync(cpm, true,
++					   SC8551_CPM_BYPASS_START_UA);
++		if (ret) {
++			dev_warn_ratelimited(cpm->dev,
++				"simulated bypass start failed: %d; suspending input\n",
++				ret);
++			sc8551_cpm_smb5_sync(cpm, false, 0);
++			cpm->smb5_stopped = true;
++			cpm->bypass = false;
++			cpm->bypass_icl_ua = 0;
++			cpm->bypass_warmup = 0;
++			cpm->bypass_holdoff = 0;
++			return;
++		}
++		cpm->bypass = true;
++		cpm->bypass_icl_ua = SC8551_CPM_BYPASS_START_UA;
++		cpm->bypass_warmup = SC8551_CPM_BYPASS_WARMUP_TICKS;
++		cpm->bypass_holdoff = 0;
++		cpm->smb5_stopped = false;
++		dev_info(cpm->dev, "simulated bypass enabled (ICL %u mA)\n",
++			 cpm->bypass_icl_ua / 1000);
++	} else {
++		u32 next;
++
++		if (cpm->bypass_warmup) {
++			cpm->bypass_warmup--;
++			return;
++		}
++		if (cpm->bypass_holdoff) {
++			cpm->bypass_holdoff--;
++			return;
++		}
++		next = sc8551_cpm_bypass_next_icl(cpm, ibat_ua, vbat_uv);
++
++		if (next != cpm->bypass_icl_ua) {
++			ret = sc8551_cpm_smb5_set_icl(cpm, next);
++			if (ret)
++				dev_warn_ratelimited(cpm->dev,
++					"bypass ICL %umA failed: %d\n",
++					next / 1000, ret);
++			else {
++				cpm->bypass_icl_ua = next;
++				cpm->bypass_holdoff =
++					SC8551_CPM_BYPASS_HOLDOFF_TICKS;
++			}
++		}
++	}
++}
++
+ static void sc8551_cpm_release_user_hold(struct sc8551_cpm *cpm, int online)
+ {
+ 	cpm->charge_held = false;
++	cpm->bypass = false;
++	cpm->bypass_icl_ua = 0;
++	cpm->bypass_warmup = 0;
++	cpm->bypass_holdoff = 0;
+ 	cpm->target_fcc_ua = SC8551_CPM_FCC_START_UA;
+ 	cpm->pps_tried = false;
+ 	if (online != TCPM_PSY_OFFLINE) {
+@@ -487,7 +644,7 @@
+ 			dev_info(cpm->dev,
+ 				 "SOC %d%%: topoff armed while charging held\n", soc);
+ 		}
+-		sc8551_cpm_apply_user_hold(cpm, online);
++		sc8551_cpm_apply_bypass(cpm, online, ibat_ua, vbat_uv);
+ 		goto resched;
+ 	}
+ 
+@@ -1161,6 +1318,26 @@
+ DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_charge_hold_fops,
+ 			 sc8551_cpm_charge_hold_get, NULL, "%llu\n");
+ 
++static int sc8551_cpm_charge_bypass_get(void *data, u64 *val)
++{
++	struct sc8551_cpm *cpm = data;
++
++	*val = READ_ONCE(cpm->bypass);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_charge_bypass_fops,
++			 sc8551_cpm_charge_bypass_get, NULL, "%llu\n");
++
++static int sc8551_cpm_bypass_icl_get(void *data, u64 *val)
++{
++	struct sc8551_cpm *cpm = data;
++
++	*val = READ_ONCE(cpm->bypass_icl_ua);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_bypass_icl_fops,
++			 sc8551_cpm_bypass_icl_get, NULL, "%llu\n");
++
+ static int sc8551_cpm_max_temp_get(void *data, u64 *val)
+ {
+ 	struct sc8551_cpm *cpm = data;
+@@ -1329,6 +1506,10 @@
+ 			    &sc8551_cpm_charge_paused_fops);
+ 	debugfs_create_file("charge_hold", 0400, cpm->dbgfs, cpm,
+ 			    &sc8551_cpm_charge_hold_fops);
++	debugfs_create_file("charge_bypass", 0400, cpm->dbgfs, cpm,
++			    &sc8551_cpm_charge_bypass_fops);
++	debugfs_create_file("bypass_icl", 0400, cpm->dbgfs, cpm,
++			    &sc8551_cpm_bypass_icl_fops);
+ 	debugfs_create_file("max_temp", 0600, cpm->dbgfs, cpm,
+ 			    &sc8551_cpm_max_temp_fops);
+ 	debugfs_create_file("cutoff_temp", 0600, cpm->dbgfs, cpm,

@@ -1,0 +1,43 @@
+Subject: [PATCH] arm64: dts: qcom: sm8250-xiaomi-elish: wire CN3927E VCM and BL24SA64 EEPROM
+
+Add the rear OV13B10 autofocus actuator (Chipnext CN3927E at 0x0c,
+powered by vreg_l4p 2.8V and vreg_l1c_1p8 1.8V) and read-only
+BL24SA64 calibration EEPROM (at 0x51, atmel,24c64 compatible) on
+&cci0_i2c0, and link lens-focus = <&rear_lens> from camera_wide.
+Values match the stock HyperOS 1 downstream camera DTSI and
+com.qti.sensormodule.elish_ofilm_ov13b10.bin.
+
+---
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
+@@ -612,6 +612,22 @@
+ };
+ 
+ &cci0_i2c0 {
++	rear_lens: lens@c {
++		compatible = "chipnext,cn3927e";
++		reg = <0x0c>;
++
++		vdd-supply = <&vreg_l4p>;
++		vin-supply = <&vreg_l1c_1p8>;
++	};
++
++	rear_eeprom: eeprom@51 {
++		compatible = "atmel,24c64";
++		reg = <0x51>;
++
++		vcc-supply = <&vreg_l1c_1p8>;
++		read-only;
++	};
++
+ 	camera_wide: camera@10 {
+ 		compatible = "ovti,ov13b10";
+ 		reg = <0x10>;
+@@ -633,6 +649,7 @@
+ 		orientation = <1>; /* Rear facing */
+ 		rotation = <0>;
+ 		flash-leds = <&rear_flash>;
++		lens-focus = <&rear_lens>;
+ 
+ 		port {
+ 			ov13b10_wide_ep: endpoint {

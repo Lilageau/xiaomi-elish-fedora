@@ -1,0 +1,106 @@
+Subject: [PATCH] drm/msm/dpu: convert CTM S31.32 sign-magnitude to Q3.15 and fix PCC transpose
+
+CONVERT_S3_15() masked off BIT_ULL(63) without negating negative
+drm_color_ctm entries, turning negative off-diagonal color correction
+coefficients positive.  Use drm_color_ctm_s31_32_to_qm_n(val, 3, 15)
+with clamping and convert dpu_hdr_bt2020_to_bt709[] to true DRM S31.32
+sign-magnitude u64 values so both userspace CTM and HDR tone mapping
+share one consistent encoding.
+
+Also fix the row-major matrix assignment in _dpu_crtc_get_pcc_coeff_hdr()
+and _dpu_crtc_get_pcc_coeff(): dpu_hw_dspp.c maps cfg->r.{r,g,b} to the
+red output row (0x10/0x1C/0x28), not column 0.  Previously both helpers
+wrote the transposed matrix, turning neutral PQ white into neon magenta.
+---
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -14,6 +14,7 @@
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_blend.h>
++#include <drm/drm_color_mgmt.h>
+ #include <drm/drm_connector.h>
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_flip_work.h>
+@@ -42,8 +43,10 @@
+ /* timeout in ms waiting for frame done */
+ #define DPU_CRTC_FRAME_DONE_TIMEOUT_MS	60
+ 
+-#define	CONVERT_S3_15(val) \
+-	(((((u64)val) & ~BIT_ULL(63)) >> 17) & GENMASK_ULL(17, 0))
++static inline u32 dpu_crtc_convert_s3_15(u64 val)
++{
++	return drm_color_ctm_s31_32_to_qm_n(val, 3, 15) & GENMASK(17, 0);
++}
+ 
+ static struct dpu_kms *_dpu_crtc_get_kms(struct drm_crtc *crtc)
+ {
+@@ -1071,9 +1074,11 @@
+ MODULE_PARM_DESC(hdr_curve,
+ 		 "0 off, 1 PQ to SDR at 100 nit, 2 at 203 nit, 3 inverted");
+ 
+-/* BT.2020 -> BT.709 (D65) in S31.32, the layout struct drm_color_ctm uses */
+-static const s64 dpu_hdr_bt2020_to_bt709[9] = {
+-	7131793195LL, -2523722783LL, -312673619LL, -535152925LL, 4865768450LL, -35648229LL, -78168405LL, -432073710LL, 4804779914LL,
++/* BT.2020 -> BT.709 (D65) in S31.32 sign-magnitude, struct drm_color_ctm */
++static const u64 dpu_hdr_bt2020_to_bt709[9] = {
++	7131793195ULL, BIT_ULL(63) | 2523722783ULL, BIT_ULL(63) | 312673619ULL,
++	BIT_ULL(63) | 535152925ULL, 4865768450ULL, BIT_ULL(63) | 35648229ULL,
++	BIT_ULL(63) | 78168405ULL, BIT_ULL(63) | 432073710ULL, 4804779914ULL,
+ };
+ 
+ static bool dpu_crtc_hdr_tone_map_needed(struct drm_crtc *crtc,
+@@ -1126,15 +1131,15 @@
+ {
+ 	memset(cfg, 0, sizeof(*cfg));
+ 
+-	cfg->r.r = CONVERT_S3_15(dpu_hdr_bt2020_to_bt709[0]);
+-	cfg->g.r = CONVERT_S3_15(dpu_hdr_bt2020_to_bt709[1]);
+-	cfg->b.r = CONVERT_S3_15(dpu_hdr_bt2020_to_bt709[2]);
+-	cfg->r.g = CONVERT_S3_15(dpu_hdr_bt2020_to_bt709[3]);
+-	cfg->g.g = CONVERT_S3_15(dpu_hdr_bt2020_to_bt709[4]);
+-	cfg->b.g = CONVERT_S3_15(dpu_hdr_bt2020_to_bt709[5]);
+-	cfg->r.b = CONVERT_S3_15(dpu_hdr_bt2020_to_bt709[6]);
+-	cfg->g.b = CONVERT_S3_15(dpu_hdr_bt2020_to_bt709[7]);
+-	cfg->b.b = CONVERT_S3_15(dpu_hdr_bt2020_to_bt709[8]);
++	cfg->r.r = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[0]);
++	cfg->r.g = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[1]);
++	cfg->r.b = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[2]);
++	cfg->g.r = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[3]);
++	cfg->g.g = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[4]);
++	cfg->g.b = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[5]);
++	cfg->b.r = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[6]);
++	cfg->b.g = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[7]);
++	cfg->b.b = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[8]);
+ }
+ 
+ static void _dpu_crtc_fill_gc_lut_hdr(struct dpu_hw_gc_lut *gc_lut)
+@@ -1166,17 +1171,17 @@
+ 	if (!ctm)
+ 		return;
+ 
+-	cfg->r.r = CONVERT_S3_15(ctm->matrix[0]);
+-	cfg->g.r = CONVERT_S3_15(ctm->matrix[1]);
+-	cfg->b.r = CONVERT_S3_15(ctm->matrix[2]);
+-
+-	cfg->r.g = CONVERT_S3_15(ctm->matrix[3]);
+-	cfg->g.g = CONVERT_S3_15(ctm->matrix[4]);
+-	cfg->b.g = CONVERT_S3_15(ctm->matrix[5]);
+-
+-	cfg->r.b = CONVERT_S3_15(ctm->matrix[6]);
+-	cfg->g.b = CONVERT_S3_15(ctm->matrix[7]);
+-	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
++	cfg->r.r = dpu_crtc_convert_s3_15(ctm->matrix[0]);
++	cfg->r.g = dpu_crtc_convert_s3_15(ctm->matrix[1]);
++	cfg->r.b = dpu_crtc_convert_s3_15(ctm->matrix[2]);
++
++	cfg->g.r = dpu_crtc_convert_s3_15(ctm->matrix[3]);
++	cfg->g.g = dpu_crtc_convert_s3_15(ctm->matrix[4]);
++	cfg->g.b = dpu_crtc_convert_s3_15(ctm->matrix[5]);
++
++	cfg->b.r = dpu_crtc_convert_s3_15(ctm->matrix[6]);
++	cfg->b.g = dpu_crtc_convert_s3_15(ctm->matrix[7]);
++	cfg->b.b = dpu_crtc_convert_s3_15(ctm->matrix[8]);
+ }
+ 
+ static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,

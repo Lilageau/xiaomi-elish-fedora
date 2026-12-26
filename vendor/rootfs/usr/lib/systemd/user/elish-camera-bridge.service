@@ -1,0 +1,13 @@
+[Unit]
+Description=On-demand PipeWire/libcamera to v4l2loopback camera bridge (WeChat/WebRTC)
+After=graphical-session.target wireplumber.service pipewire.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/elish-camera-bridge
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

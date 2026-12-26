@@ -323,6 +323,17 @@ fi
 [ "$(sha256sum "$QBOOTCTL_TB" | cut -d' ' -f1)" = "9dc68fdc00309dacedaf5077d83c673f531c4abce37a65453830455b8de8b67b" ] \
     || die "qbootctl 源码 sha256 不匹配"
 
+# qsee-supplicant 0.1.1（RPMB/Gatekeeper 补丁，指纹 QSEE TA 加载器）
+# 注意：GitHub auto-generated tarball 的 sha256 与 Arch PKGBUILD 的本地 tarball 不同，
+# 这里只做非空检查，补丁能否干净应用才是真正的完整性校验。
+QSSEE_TB="$LOCAL_SRC/qsee-supplicant-0.1.1.tar.gz"
+if [ ! -s "$QSSEE_TB" ]; then
+    curl -fL --retry 3 --connect-timeout 15 --max-time 120 -o "$QSSEE_TB" \
+        "https://github.com/wrobelda/qsee-supplicant/archive/refs/tags/v0.1.1.tar.gz" \
+        || die "下载 qsee-supplicant 源码失败"
+fi
+[ -s "$QSSEE_TB" ] || die "qsee-supplicant 源码为空"
+
 # libgtop 2.41.3（arm64 model name 补丁）
 # 官方 libgtop2 只读 x86 /proc/cpuinfo 的 "model name" 字段，arm64 无此字段 →
 # gnome-control-center 的 About 页处理器一栏为空。补丁在 cpuinfo 缺 model name
@@ -337,7 +348,7 @@ fi
     || die "libgtop 源码 sha256 不匹配"
 
 # 解压 + 打补丁（幂等：只在目标目录缺失时重建）
-log "解压并打补丁 libssc / iio-sensor-proxy / qbootctl / libgtop"
+log "解压并打补丁 libssc / iio-sensor-proxy / qbootctl / qsee-supplicant / libgtop"
 if [ ! -f "$TREE/root/build/libssc/meson.build" ]; then
     rm -rf "$TREE/root/build/libssc"
     # libssc orig tarball 顶层目录即 libssc/（无需 rename）
@@ -362,6 +373,13 @@ if [ ! -f "$TREE/root/build/qbootctl/meson.build" ]; then
     mkdir -p "$TREE/root/build/qbootctl"
     tar -xzf "$QBOOTCTL_TB" -C "$TREE/root/build/qbootctl" --strip-components=1 --no-same-owner
     [ -f "$TREE/root/build/qbootctl/meson.build" ] || die "qbootctl 源码解包异常"
+fi
+if [ ! -f "$TREE/root/build/qsee-supplicant-0.1.1/Makefile" ]; then
+    rm -rf "$TREE/root/build/qsee-supplicant-0.1.1"
+    tar -xzf "$QSSEE_TB" -C "$TREE/root/build"
+    # GitHub tarball 顶层目录是 qsee-supplicant-0.1.1/
+    patch -d "$TREE/root/build/qsee-supplicant-0.1.1" -p1 -i "$REPO/vendor/patches/qsee-supplicant-rpmb-gatekeeper.patch"
+    [ -f "$TREE/root/build/qsee-supplicant-0.1.1/Makefile" ] || die "qsee-supplicant 源码解包异常"
 fi
 if [ ! -f "$TREE/root/build/libgtop-2.41.3/configure" ]; then
     rm -rf "$TREE/root/build/libgtop-2.41.3"
@@ -541,6 +559,16 @@ else
     echo 'WARN: /root/build/qbootctl 不存在，跳过 qbootctl 编译（防砖 A/B 切换将不可用）'
 fi
 
+# --- 编译 qsee-supplicant（QSEE TA 加载器，指纹硬件支持）---
+if [ -d /root/build/qsee-supplicant-0.1.1 ]; then
+    echo '--- 编译 qsee-supplicant ---'
+    make -C /root/build/qsee-supplicant-0.1.1 all 2>/dev/null \
+        && make -C /root/build/qsee-supplicant-0.1.1 install-systemd install-bin 2>/dev/null \
+        && echo 'OK: qsee-supplicant' || echo 'WARN: qsee-supplicant 编译失败'
+else
+    echo 'WARN: /root/build/qsee-supplicant-0.1.1 不存在，跳过 qsee-supplicant 编译（指纹不可用）'
+fi
+
 # --- 编译 libgtop（arm64 model name 补丁：About 页处理器型号）---
 #     官方 libgtop2 只读 x86 /proc/cpuinfo 的 "model name"，arm64 无此字段 →
 #     About 页处理器一栏为空。补丁在 cpuinfo 缺 model name 时回退 lscpu 解析。
@@ -564,6 +592,41 @@ if [ -d /root/build/libgtop-2.41.3 ]; then
     fi
 else
     echo 'WARN: /root/build/libgtop-2.41.3 不存在，跳过 libgtop 编译（About 页处理器为空）'
+fi
+
+# --- 编译 elish 用户态组件（同步自上游 arch4elish）---
+#     4 个 C/C++ 组件在 chroot 内原生编译为 aarch64：
+#       elish-speaker-dsp.so       LADSPA 插件（WirePlumber DSP 音效）
+#       elish-speaker-compressor.so LADSPA 插件（扬声器压缩器）
+#       elish-airoha-gnss           AG3335 GNSS 串口守护
+#       elish-camera-engine          libcamera 相机引擎（需 libcamera-devel）
+if [ -d /usr/src/elish-userland ]; then
+    dnf -y install gcc gcc-c++ libcamera-devel libjpeg-devel >/dev/null 2>&1 || true
+    echo '--- 编译 elish 用户态组件 ---'
+    # LADSPA 插件输出目录（缺失会导致 -o 路径写入失败）
+    mkdir -p /usr/lib/ladspa
+    # LADSPA DSP 插件（需 elish-speaker-dsp-ctl.h 同目录）
+    gcc -O2 -Wall -Wextra -fPIC -shared -o /usr/lib/ladspa/elish-speaker-dsp.so \
+        /usr/src/elish-userland/elish-speaker-dsp.c -lm \
+        && echo 'OK: elish-speaker-dsp.so' || { echo 'WARN: elish-speaker-dsp.so 编译失败'; gcc -O2 -fPIC -shared -o /usr/lib/ladspa/elish-speaker-dsp.so /usr/src/elish-userland/elish-speaker-dsp.c -lm 2>&1 | tail -5; }
+    # LADSPA 压缩器插件
+    gcc -O2 -fPIC -shared -o /usr/lib/ladspa/elish-speaker-compressor.so \
+        /usr/src/elish-userland/elish-speaker-compressor.c -lm \
+        && echo 'OK: elish-speaker-compressor.so' || { echo 'WARN: elish-speaker-compressor.so 编译失败'; gcc -O2 -fPIC -shared -o /usr/lib/ladspa/elish-speaker-compressor.so /usr/src/elish-userland/elish-speaker-compressor.c -lm 2>&1 | tail -5; }
+    # GNSS 串口守护
+    gcc -O2 -Wall -Wextra -Wl,-z,relro,-z,now -o /usr/bin/elish-airoha-gnss \
+        /usr/src/elish-userland/elish-airoha-gnss.c 2>/dev/null \
+        && echo 'OK: elish-airoha-gnss' || echo 'WARN: elish-airoha-gnss 编译失败'
+    # 相机引擎（需 libcamera + libjpeg）
+    g++ -std=c++20 -O2 -Wall -Wextra \
+        /usr/src/elish-userland/elish-camera-engine.cpp \
+        $(pkg-config --cflags --libs libcamera libjpeg 2>/dev/null) \
+        -lpthread -o /usr/local/bin/elish-camera-engine 2>/dev/null \
+        && echo 'OK: elish-camera-engine' || echo 'WARN: elish-camera-engine 编译失败'
+    # 清理源文件（编译产物已安装到目标路径）
+    rm -rf /usr/src/elish-userland
+else
+    echo 'WARN: /usr/src/elish-userland 不存在，跳过 elish 用户态组件编译'
 fi
 
 # --- 构建并安装 elish-libcamera-tuning（libcamera SoftISP 调优 YAML）---

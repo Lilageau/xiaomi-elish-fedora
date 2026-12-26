@@ -1,0 +1,8 @@
+// Allow the desktop user to manage display color profiles in colord
+// from local sessions, user units, and SSH (single-user tablet).
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.freedesktop.color-manager.") === 0 &&
+        subject.user == "elish") {
+        return polkit.Result.YES;
+    }
+});

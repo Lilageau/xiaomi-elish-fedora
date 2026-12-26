@@ -16,6 +16,7 @@ the switch is turned back off. The quick settings Auto Rotate toggle from the
 elish-autorotate@elish extension writes exactly that key.
 '''
 import argparse
+import glob
 import math
 import os
 import re
@@ -37,7 +38,9 @@ SSC = os.environ.get('ELISH_AUTOROTATE_SSC', '/usr/bin/ssccli')
 ROTATE = os.environ.get('ELISH_AUTOROTATE_ROTATE', '/usr/local/bin/elish-rotate')
 LOCK_MONITOR = os.environ.get('ELISH_AUTOROTATE_LOCK_MONITOR', '/usr/bin/gsettings')
 # Overridable so the pause path can be exercised with a file a test can write.
-DPMS = os.environ.get('ELISH_AUTOROTATE_DPMS', '/sys/class/drm/card0-DSI-1/dpms')
+DPMS_OVERRIDE = os.environ.get('ELISH_AUTOROTATE_DPMS')
+DEFAULT_BATCH_PERIOD_US = '333000'
+DEFAULT_NO_WAKEUP = '1'
 
 
 def to_device(xs, ys, zs):
@@ -68,20 +71,34 @@ def rotate(transform, dry_run):
 
 
 def panel_on():
-    # Sampling at 3 Hz keeps the sensor DSP awake; with the screen off nobody can
+    # Sampling keeps the sensor DSP awake; with the screen off nobody can
     # see the result, so pause until it comes back.
-    try:
-        with open(DPMS) as handle:
-            return handle.read().strip() != 'Off'
-    except OSError:
+    if DPMS_OVERRIDE is not None:
+        paths = [DPMS_OVERRIDE]
+    else:
+        paths = sorted(glob.glob('/sys/class/drm/card*-DSI-1/dpms'))
+        if not paths:
+            paths = sorted(glob.glob('/sys/class/drm/card*-DSI-*/dpms'))
+    if not paths:
         return True
+    for path in paths:
+        try:
+            with open(path) as handle:
+                if handle.read().strip() == 'Off':
+                    return False
+        except OSError:
+            continue
+    return True
 
 
 def spawn():
     # One day: the process is respawned by the stall watchdog long before then.
+    env = os.environ.copy()
+    env.setdefault('SSC_BATCH_PERIOD_US', DEFAULT_BATCH_PERIOD_US)
+    env.setdefault('SSC_NO_WAKEUP', DEFAULT_NO_WAKEUP)
     return subprocess.Popen([SSC, '--sensor', 'accelerometer', '--timeout', '86400'],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            text=True, bufsize=1)
+                            text=True, bufsize=1, env=env)
 
 
 def read_lock_value():
@@ -192,10 +209,10 @@ def main():
     ap.add_argument('--verbose', action='store_true')
     args = ap.parse_args()
 
-    proc = spawn()
     # The switch is read synchronously before the first transform, so a session
-    # that was locked at login never rotates once before the monitor catches up.
+    # that was locked at login never rotates once or starts SLPI streaming.
     lock = LockWatch()
+    proc = spawn() if (panel_on() and not lock.value) else None
     print('elish-autorotate: watching accelerometer (settle %.1fs)' % args.settle, flush=True)
     print('elish-autorotate: %s' % describe_lock(lock.value), flush=True)
 
@@ -219,19 +236,26 @@ def main():
                 candidate = None
                 print('elish-autorotate: %s' % describe_lock(lock.value), flush=True)
 
-            if proc is not None and not panel_on():
-                print('elish-autorotate: panel off, pausing sampling', flush=True)
+            on = panel_on()
+            should_sample = on and not lock.value
+            if proc is not None and not should_sample:
+                reason = 'panel off' if not on else 'orientation locked'
+                print('elish-autorotate: %s, pausing sampling' % reason, flush=True)
                 stop(proc)
                 proc = None
                 current = None
+                candidate = None
                 continue
             elif proc is None:
-                if panel_on():
-                    print('elish-autorotate: panel on, resuming sampling', flush=True)
+                if should_sample:
+                    print('elish-autorotate: resuming sampling', flush=True)
                     proc = spawn()
                     last_sample = time.monotonic()
                 else:
-                    time.sleep(1)
+                    if lock.poll(1.0):
+                        current = None
+                        candidate = None
+                        print('elish-autorotate: %s' % describe_lock(lock.value), flush=True)
                 continue
 
             # Select with a timeout: a plain readline() blocks forever when the

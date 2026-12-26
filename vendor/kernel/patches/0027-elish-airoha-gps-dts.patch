@@ -1,0 +1,87 @@
+diff --git a/arch/arm64/boot/dts/qcom/sm8250.dtsi b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+--- a/arch/arm64/boot/dts/qcom/sm8250.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+@@ -1660,6 +1660,23 @@
+ 				status = "disabled";
+ 			};
+ 
++			uart5: serial@994000 {
++				compatible = "qcom,geni-uart";
++				reg = <0 0x00994000 0 0x4000>;
++				clock-names = "se";
++				clocks = <&gcc GCC_QUPV3_WRAP0_S5_CLK>;
++				pinctrl-names = "default";
++				pinctrl-0 = <&qup_uart5_default>;
++				interrupts = <GIC_SPI 606 IRQ_TYPE_LEVEL_HIGH>;
++				power-domains = <&rpmhpd RPMHPD_CX>;
++				operating-points-v2 = <&qup_opp_table>;
++				interconnects = <&qup_virt MASTER_QUP_CORE_0 0 &qup_virt SLAVE_QUP_CORE_0 0>,
++						<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_QUP_0 0>;
++				interconnect-names = "qup-core",
++						     "qup-config";
++				status = "disabled";
++			};
++
+ 			i2c6: i2c@998000 {
+ 				compatible = "qcom,geni-i2c";
+ 				reg = <0 0x00998000 0 0x4000>;
+@@ -5808,6 +5825,11 @@
+ 				function = "qup2";
+ 			};
+ 
++			qup_uart5_default: qup-uart5-default-state {
++				pins = "gpio12", "gpio13", "gpio14", "gpio15";
++				function = "qup5";
++			};
++
+ 			qup_uart6_default: qup-uart6-default-state {
+ 				pins = "gpio16", "gpio17", "gpio18", "gpio19";
+ 				function = "qup6";
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
+@@ -37,6 +37,7 @@
+ 
+ 	aliases {
+ 		serial0 = &uart6;
++		serial1 = &uart5;
+ 	};
+ 
+ 	battery: battery {
+@@ -1219,6 +1220,15 @@
+ 		input-enable;
+ 		bias-pull-up;
+ 	};
++
++	gps_clk_default: gps-clk-default-state {
++		pins = "gpio3";
++		function = "func1";
++		power-source = <0>;
++		bias-disable;
++		input-disable;
++		output-low;
++	};
+ };
+ 
+ &pm8150b_typec {
+@@ -1659,6 +1669,20 @@
+ 	};
+ };
+ 
++&uart5 {
++	status = "okay";
++};
++
++&{/} {
++	airoha_gps: airoha-gps {
++		compatible = "airoha,ag3335-gps";
++		pinctrl-names = "default";
++		pinctrl-0 = <&gps_clk_default>;
++		ldo-gpios = <&tlmm 46 GPIO_ACTIVE_HIGH>;
++		enable-gpios = <&tlmm 158 GPIO_ACTIVE_HIGH>;
++	};
++};
++
+ &usb_1 {
+ 	/* USB 2.0 only */
+ 	qcom,select-utmi-as-pipe-clk;

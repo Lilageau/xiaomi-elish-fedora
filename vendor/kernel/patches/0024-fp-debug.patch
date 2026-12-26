@@ -1,0 +1,70 @@
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -131,6 +131,15 @@
+ 	QSEECOM_TZ_CMD_LISTENER_RESPONSE	= 3,
+ };
+ 
++/*
++ * EXPERIMENT: some QSEE versions want the "whitelist" listener response
++ * (owner QSEE_OS / svc listener / cmd 5, four parameters) instead of the
++ * plain one. Toggled at runtime for testing.
++ */
++static bool qseecom_listener_whitelist __read_mostly;
++module_param_named(qseecom_listener_whitelist, qseecom_listener_whitelist, bool, 0644);
++MODULE_PARM_DESC(qseecom_listener_whitelist, "Use the whitelist listener response variant (cmd 5)");
++
+ enum qcom_scm_qseecom_tz_cmd_info {
+ 	QSEECOM_TZ_CMD_INFO_VERSION		= 3,
+ };
+@@ -2149,12 +2158,34 @@
+ 
+ 	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+ 	desc.svc = QSEECOM_TZ_SVC_LISTENER;
+-	desc.cmd = QSEECOM_TZ_CMD_LISTENER_RESPONSE;
+-	desc.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_VAL);
+-	desc.args[0] = id;
+-	desc.args[1] = status;
++	if (qseecom_listener_whitelist) {
++		desc.cmd = 5; /* LISTENER_RESPONSE_HANDLER_WITH_WHITELIST */
++		desc.arginfo = QCOM_SCM_ARGS(4, QCOM_SCM_VAL, QCOM_SCM_VAL,
++					     QCOM_SCM_RW, QCOM_SCM_VAL);
++		desc.args[0] = id;
++		desc.args[1] = status;
++		desc.args[2] = 0;
++		desc.args[3] = 0;
++	} else {
++		desc.cmd = QSEECOM_TZ_CMD_LISTENER_RESPONSE;
++		desc.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_VAL);
++		desc.args[0] = id;
++		desc.args[1] = status;
++	}
++
++	{
++		int ret = __qcom_scm_qseecom_call(&desc, res);
+ 
+-	return __qcom_scm_qseecom_call(&desc, res);
++		if (ret)
++			dev_err(__scm->dev,
++				"qseecom: listener %u response (status %u, whitelist %d) failed: %d\n",
++				id, status, qseecom_listener_whitelist, ret);
++		else
++			dev_info(__scm->dev,
++				 "qseecom: listener %u response ok (status %u, whitelist %d, next result %lld)\n",
++				 id, status, qseecom_listener_whitelist, res->result);
++		return ret;
++	}
+ }
+ 
+ /*
+@@ -2335,6 +2366,11 @@
+ 	if (!sb_phys)
+ 		return -EINVAL;
+ 
++	dev_info(__scm->dev,
++		 "qseecom: listener %u sb phys %pa len %zu (above 4G: %d)\n",
++		 listener->id, &sb_phys, listener->sb_len,
++		 (int)(upper_32_bits(sb_phys) != 0));
++
+ 	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+ 	desc.svc = QSEECOM_TZ_SVC_LISTENER;
+ 	desc.cmd = QSEECOM_TZ_CMD_LISTENER_REGISTER;

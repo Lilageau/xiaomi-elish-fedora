@@ -11,10 +11,12 @@
 #
 # 用法:
 #   scripts/build-esp.sh --kernel <Image> --initrd <file> --dtb-csot <file> --dtb-boe <file>
+#                [--dtb-csot-fpc <file> --dtb-boe-fpc <file>]
 #                --out-dir <dir> [--panel csot|boe|both] [--cmdline "..."]
 #                [--efi <BOOTAA64.EFI>]
-#   --dtb-csot / --dtb-boe 均必填：镜像内同时放两个面板的 DTB + 4 个 entry
-#   （每面板：常规 + debug），仅 loader.conf default 随 --panel 变化
+#   --dtb-csot / --dtb-boe 均必填；--dtb-*-fpc 可选（指纹硬件变体）。
+#   镜像内放全部已提供 DTB + 对应 entry（每变体：常规 + debug），
+#   仅 loader.conf default 随 --panel 变化
 #   （刷错面板仍可在 boot menu 救回）。debug 条目带 elish.debug=1（Debug Mode
 #   观测：挂死/锁死检测器 + elish-debug.service），日常条目以 nowatchdog 关闭检测器。
 #
@@ -62,6 +64,8 @@ KERNEL=""
 INITRD=""
 DTB_CSOT=""
 DTB_BOE=""
+DTB_CSOT_FPC=""
+DTB_BOE_FPC=""
 EFI=""
 OUT_DIR=""
 SIZE_MIB=384
@@ -79,6 +83,8 @@ while [ $# -gt 0 ]; do
     --initrd)   INITRD="${2:?}"; shift 2 ;;
     --dtb-csot) DTB_CSOT="${2:?}"; shift 2 ;;
     --dtb-boe)  DTB_BOE="${2:?}"; shift 2 ;;
+    --dtb-csot-fpc) DTB_CSOT_FPC="${2:?}"; shift 2 ;;
+    --dtb-boe-fpc)  DTB_BOE_FPC="${2:?}"; shift 2 ;;
     --efi)      EFI="${2:?}"; shift 2 ;;
     --out-dir)  OUT_DIR="${2:?}"; shift 2 ;;
     --size-mib) SIZE_MIB="${2:?}"; shift 2 ;;
@@ -151,17 +157,20 @@ build_one() { # $1=panel
   def="fedora-elish-$panel.conf"
   printf 'default %s\ntimeout 3\nconsole-mode max\neditor no\n' "$def" >"$work/loader/loader.conf"
 
-  # 容错：无论面板，都放进 csot + boe 两个 DTB 和 4 个 entry（每面板：常规 +
-  # debug），仅 loader.conf 的 default 指向当前面板。这样即使刷错面板
+  # 容错：放进所有已提供的面板 DTB + 对应 entry（每变体：常规 + debug），
+  # 仅 loader.conf 的 default 指向当前面板。这样即使刷错面板
   # （csot/boe 混淆），镜像里仍有另一面板的 DTB + entry，可在 boot menu 手动选
-  # 对应 entry 救回，避免「镜像根本没有对应 DTB → 无法启动」。对齐原项目
-  # make-esp-image.sh 的「双 DTB + 多 entry」容错设计，并含 Debug Mode 双入口。
+  # 对应 entry 救回。fpc 变体（指纹硬件）同理。
   [ -f "$DTB_CSOT" ] || die "缺 DTB_CSOT: ${DTB_CSOT:-（未传 --dtb-csot）}"
   [ -f "$DTB_BOE" ]  || die "缺 DTB_BOE: ${DTB_BOE:-（未传 --dtb-boe）}"
+  # 收集全部可用变体
+  local variants="csot boe"
   cp -- "$DTB_CSOT" "$work/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb"
   cp -- "$DTB_BOE"  "$work/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb"
+  [ -n "$DTB_CSOT_FPC" ] && [ -f "$DTB_CSOT_FPC" ] && { cp -- "$DTB_CSOT_FPC" "$work/dtbs/qcom/sm8250-xiaomi-elish-csot-fpc.dtb"; variants="$variants csot-fpc"; }
+  [ -n "$DTB_BOE_FPC" ]  && [ -f "$DTB_BOE_FPC" ]  && { cp -- "$DTB_BOE_FPC"  "$work/dtbs/qcom/sm8250-xiaomi-elish-boe-fpc.dtb";  variants="$variants boe-fpc"; }
   DEBUG_OPTS="$(build_debug_cmdline)"
-  for p in csot boe; do
+  for p in $variants; do
     write_entry "$work/loader/entries/fedora-elish-$p.conf" \
       "Fedora elish ($p panel)" "/initramfs.img" "$p"
     # Debug Mode 条目（elish.debug=1 → elish-debug.service 激活挂死/锁死观测）
@@ -218,14 +227,16 @@ if errs:
 print("BPB ok: %d-byte sectors, FAT32, label=%s" % (bps, label))
 PY
 
-  # 校验 3：mdir 确认 entry 引用的内核/initramfs/DTB 都真实存在于镜像内（双 DTB + 4 entry）
-  for f in /EFI/BOOT/BOOTAA64.EFI /EFI/systemd/systemd-bootaa64.efi /loader/loader.conf /vmlinuz /initramfs.img \
-           /dtbs/qcom/sm8250-xiaomi-elish-csot.dtb /dtbs/qcom/sm8250-xiaomi-elish-boe.dtb \
-           /loader/entries/fedora-elish-csot.conf /loader/entries/fedora-elish-boe.conf \
-           /loader/entries/fedora-elish-csot-debug.conf /loader/entries/fedora-elish-boe-debug.conf; do
+  # 校验 3：mdir 确认 entry 引用的内核/initramfs/DTB 都真实存在于镜像内
+  for f in /EFI/BOOT/BOOTAA64.EFI /EFI/systemd/systemd-bootaa64.efi /loader/loader.conf /vmlinuz /initramfs.img; do
     mdir -i "$img" </dev/null "::${f}" >/dev/null 2>&1 || die "$img: ${f} 缺失或不可读"
   done
-  log "mdir: 所有 loader 文件存在（双面板容错）"
+  for p in $variants; do
+    mdir -i "$img" </dev/null "::/dtbs/qcom/sm8250-xiaomi-elish-$p.dtb" >/dev/null 2>&1 || die "$img: DTB $p 缺失"
+    mdir -i "$img" </dev/null "::/loader/entries/fedora-elish-$p.conf" >/dev/null 2>&1 || die "$img: entry $p 缺失"
+    mdir -i "$img" </dev/null "::/loader/entries/fedora-elish-$p-debug.conf" >/dev/null 2>&1 || die "$img: entry $p-debug 缺失"
+  done
+  log "mdir: 所有 loader 文件存在（$variants）"
 
   # 校验 4：契约校验（对齐上游 verify-boot-payload.sh 的 check_entry）
   #   读取镜像内的 loader.conf 与 entry，确认 default 指向真实存在的 entry、
@@ -235,29 +246,28 @@ PY
   [ -n "$default_entry" ] || die "$img: loader.conf 缺少 default 条目"
   mdir -i "$img" </dev/null "::/loader/entries/$default_entry" >/dev/null 2>&1 \
     || die "$img: default 指向不存在的 entry: $default_entry"
-  for en in fedora-elish-csot fedora-elish-boe; do
-    ep=$(echo "$en" | grep -oE 'csot|boe')
+  for en in $variants; do
     names="$en $en-debug"
     for n in $names; do
-      entry=$(mtype -i "$img" "::/loader/entries/$n.conf" 2>/dev/null) \
-        || die "$img: 读取 /loader/entries/$n.conf 失败"
-      echo "$entry" | grep -q 'root=PARTLABEL=linux' || die "$img: $n.conf 缺 root=PARTLABEL=linux"
-      echo "$entry" | grep -q 'rootfstype=ext4' || die "$img: $n.conf 缺 rootfstype=ext4"
-      echo "$entry" | grep -q "sm8250-xiaomi-elish-$ep.dtb" \
-        || die "$img: $n.conf 的 devicetree 与面板 $ep 不匹配"
+      entry=$(mtype -i "$img" "::/loader/entries/fedora-elish-$n.conf" 2>/dev/null) \
+        || die "$img: 读取 /loader/entries/fedora-elish-$n.conf 失败"
+      echo "$entry" | grep -q 'root=PARTLABEL=linux' || die "$img: fedora-elish-$n.conf 缺 root=PARTLABEL=linux"
+      echo "$entry" | grep -q 'rootfstype=ext4' || die "$img: fedora-elish-$n.conf 缺 rootfstype=ext4"
+      echo "$entry" | grep -q "sm8250-xiaomi-elish-$en.dtb" \
+        || die "$img: fedora-elish-$n.conf 的 devicetree 与变体 $en 不匹配"
       # 模式标记（P2 Debug Mode 双入口契约）：debug 条目必须携带 elish.debug=1；
       # daily 条目必须用 nowatchdog 关闭编译内置的锁死检测器。
       case "$n" in
         *-debug)
-          echo "$entry" | grep -q 'elish.debug=1' || die "$img: $n.conf 缺 elish.debug=1（Debug Mode 入口）"
+          echo "$entry" | grep -q 'elish.debug=1' || die "$img: fedora-elish-$n.conf 缺 elish.debug=1（Debug Mode 入口）"
           ;;
         *)
-          echo "$entry" | grep -q 'nowatchdog' || die "$img: $n.conf 缺 nowatchdog（daily 条目须关闭锁死检测器）"
+          echo "$entry" | grep -q 'nowatchdog' || die "$img: fedora-elish-$n.conf 缺 nowatchdog（daily 条目须关闭锁死检测器）"
           ;;
       esac
     done
   done
-  log "契约校验通过：default + root=PARTLABEL=linux + rootfstype=ext4 + 面板 DTB + daily/debug 模式标记"
+  log "契约校验通过：default + root=PARTLABEL=linux + rootfstype=ext4 + 变体 DTB + daily/debug 模式标记"
 
   ( cd "$OUT_DIR" && sha256sum "esp-$1.img" >"esp-$1.img.sha256" )
   log "esp-$panel.img $(stat -c%s "$img") bytes"

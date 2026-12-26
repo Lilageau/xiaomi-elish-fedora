@@ -1,0 +1,809 @@
+Subject: [PATCH] power: supply: elish: enable fast charge safely
+
+The elish DTS already describes the dual fuel gauge, the SC8551 master
+and slave charge pumps, the SC8551 CP manager and the PM8150B SMB5
+charger, but none of the four matching drivers was enabled and the
+charge-pump manager only throttled to 2 A at 48 C without a hard cutoff
+or suspend handling.
+
+Changes:
+- elish DTS: throttle at 50 C (max-temp-decidegrees = <500>) and hand
+  CV/topoff back to SMB5 at 80 % SOC. The driver uses a hard pump cutoff
+  5 C above the throttle threshold unless cutoff-temp-decidegrees is
+  provided.
+- sc8551_cp_manager: read gauge data before driving the pumps and fall
+  back to SMB5 on gauge failure; enforce the hard cutoff by stopping the
+  pumps, exiting PPS and locking fast charge until the pack cools below
+  the throttle threshold; restore the SMB5 direct path with a reduced
+  input limit while locked; expose thermal state through debugfs; turn
+  the pumps off and hand charging back to SMB5 on suspend/remove and
+  resume regulation afterwards.
+- sc8551: program the hardware BAT OCP (12 A) and BUS OCP (4 A per
+  pump) in probe instead of relying on power-up defaults.
+- sc8551_cp_manager: re-arm topoff from the FIXED state after its dwell;
+  limit the measured VBUS against the CV cap rather than the PPS request,
+  so cable drop cannot lock the loop at a lower current; only arm the
+  low-power topoff timer while the pumps are driving the load; re-assert
+  the live PPS operating current after TCPM resets it to the fixed
+  contract; and restart an idle pump at a safe startup voltage after a
+  reset instead of leaving VBUS above the 2:1 startup guard.
+- qcom_smbx: program the SMB5 input current limit with AICL cancelled
+  and disabled and the software override latched, and report the
+  programmed register value, so the intended static fallback limits
+  are actually enforced.
+---
+--- a/drivers/power/supply/sc8551.c
++++ b/drivers/power/supply/sc8551.c
+@@ -111,6 +111,42 @@
+ 				  SC8551_VAC_OVP_MASK, data);
+ }
+ 
++static int sc8551_set_bat_ocp(struct sc8551_chip *chip, int ma)
++{
++	const int max_ma = SC8551_BAT_OCP_BASE +
++			   SC8551_BAT_OCP_MASK * SC8551_BAT_OCP_LSB;
++	u8 data;
++
++	if (ma < SC8551_BAT_OCP_BASE)
++		ma = SC8551_BAT_OCP_BASE;
++	if (ma > max_ma)
++		ma = max_ma;
++	data = ((ma - SC8551_BAT_OCP_BASE) / SC8551_BAT_OCP_LSB)
++	       << SC8551_BAT_OCP_SHIFT;
++
++	return regmap_update_bits(chip->regmap, SC8551_BAT_OCP_REG,
++				  SC8551_BAT_OCP_DIS_BIT |
++				  SC8551_BAT_OCP_MASK, data);
++}
++
++static int sc8551_set_bus_ocp(struct sc8551_chip *chip, int ma)
++{
++	const int max_ma = SC8551_BUS_OCP_BASE +
++			   SC8551_BUS_OCP_MASK * SC8551_BUS_OCP_LSB;
++	u8 data;
++
++	if (ma < SC8551_BUS_OCP_BASE)
++		ma = SC8551_BUS_OCP_BASE;
++	if (ma > max_ma)
++		ma = max_ma;
++	data = ((ma - SC8551_BUS_OCP_BASE) / SC8551_BUS_OCP_LSB)
++	       << SC8551_BUS_OCP_SHIFT;
++
++	return regmap_update_bits(chip->regmap, SC8551_BUS_OCP_UCP_REG,
++				  SC8551_BUS_OCP_DIS_BIT |
++				  SC8551_BUS_OCP_MASK, data);
++}
++
+ static int sc8551_enable_charge(struct sc8551_chip *chip, bool en)
+ {
+ 	return regmap_update_bits(chip->regmap, SC8551_CHG_CTRL_REG,
+@@ -492,6 +528,14 @@
+ 	sc8551_set_bat_ovp(chip, 5000);
+ 	sc8551_set_bus_ovp(chip, 12300);
+ 	sc8551_set_ac_ovp(chip, 13000);
++	ret = sc8551_set_bat_ocp(chip, 12000);
++	if (ret)
++		return dev_err_probe(chip->dev, ret,
++				     "failed to set BAT OCP\n");
++	ret = sc8551_set_bus_ocp(chip, 4000);
++	if (ret)
++		return dev_err_probe(chip->dev, ret,
++				     "failed to set BUS OCP\n");
+ 
+ 
+ 	if (client->irq > 0) {
+--- a/drivers/power/supply/sc8551_cp_manager.c
++++ b/drivers/power/supply/sc8551_cp_manager.c
+@@ -17,6 +17,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/pm.h>
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/seq_file.h>
+@@ -27,6 +28,8 @@
+ #define SC8551_CP_MODE_2_1	1
+ /* SMB5 ICL to restore for the direct-charge path (uA) */
+ #define QCOM_SMB5_ICL	3000000
++/* SMB5 ICL while thermally locked out of the pumps (uA) */
++#define QCOM_SMB5_ICL_THERMAL	1500000
+ 
+ /* closed-loop regulation */
+ #define SC8551_CPM_RES		2	/* 2:1 charge pump */
+@@ -42,7 +45,7 @@
+ #define SC8551_CPM_PATH_R_MOHM	60
+ /* hand CV/top-off back to the SMB5 before the cell is full */
+ #define SC8551_CPM_TOPOFF_SOC	85
+-#define SC8551_CPM_RECHARGE_SOC	75
++#define SC8551_CPM_RECHARGE_DELTA	5
+ /* fast-charge power-collapse cutoff */
+ #define SC8551_CPM_LOWP_MW	8000
+ #define SC8551_CPM_LOWP_SOC	70
+@@ -77,6 +80,7 @@
+ 	u32 target_fcc_ua;	/* ramped toward charge_fcc_ua */
+ 	u32 cable_r_mohm;
+ 	int max_temp;		/* deci-degC throttle threshold */
++	int cutoff_temp;	/* deci-degC hard pump cutoff */
+ 	u32 topoff_soc;		/* hand off to SMB5 at this SOC */
+ 	struct power_supply *gauge;
+ 	bool auto_mode;
+@@ -98,8 +102,12 @@
+ 	unsigned long lowp_jiffies;
+ 	s64 power_mw_smooth;
+ 	bool force;
++	bool thermal_lock;
++	bool sensor_fault;
++	bool suspended;
+ 	u32 fault_count;
+ 	unsigned long last_req;
++	u32 no_ibus_ticks;
+ 
+ 	struct mutex lock;
+ 	struct dentry *dbgfs;
+@@ -217,13 +225,13 @@
+ 	return cpm->force || online == TCPM_PSY_PPS_ONLINE;
+ }
+ 
+-static int sc8551_cpm_smb5_sync(struct sc8551_cpm *cpm, bool on)
++static int sc8551_cpm_smb5_sync(struct sc8551_cpm *cpm, bool on, u32 icl_ua)
+ {
+ 	union power_supply_propval p = {};
+ 	int ret;
+ 
+ 	if (on) {
+-		p.intval = QCOM_SMB5_ICL;
++		p.intval = icl_ua;
+ 		power_supply_set_property(cpm->smb5_psy,
+ 					  POWER_SUPPLY_PROP_CURRENT_MAX,
+ 					  &p);
+@@ -285,6 +293,42 @@
+ 	cancel_delayed_work_sync(&cpm->keepalive_work);
+ }
+ 
++/*
++ * Turn the pumps off and hand charging back to the SMB5 direct path.
++ * Safe to call in every state: the pump, SMB5 and PPS changes are only
++ * issued when they are actually active.
++ */
++static void sc8551_cpm_pump_off(struct sc8551_cpm *cpm)
++{
++	if (!cpm->cp_on && !cpm->master_on && !cpm->slave_on)
++		return;
++
++	sc8551_cpm_cp_apply(cpm, false);
++	cpm->master_on = false;
++	cpm->slave_on = false;
++	cpm->cp_on = false;
++}
++
++static void sc8551_cpm_fallback_smb5(struct sc8551_cpm *cpm, int online,
++				     u32 icl_ua)
++{
++	sc8551_cpm_pump_off(cpm);
++	cpm->lowp = false;
++	cpm->power_mw_smooth = 0;
++	cpm->no_ibus_ticks = 0;
++	if (cpm->smb5_stopped) {
++		sc8551_cpm_smb5_sync(cpm, true, icl_ua);
++		cpm->smb5_stopped = false;
++	} else if (online != TCPM_PSY_OFFLINE && icl_ua) {
++		sc8551_cpm_smb5_sync(cpm, true, icl_ua);
++	}
++	if (cpm->pps_on) {
++		if (!sc8551_cpm_tcpm_set(cpm, POWER_SUPPLY_PROP_ONLINE,
++					 TCPM_PSY_FIXED_ONLINE))
++			cpm->pps_on = false;
++	}
++}
++
+ /* ------------------------------------------------------------------ */
+ /* closed-loop regulation                                             */
+ /* ------------------------------------------------------------------ */
+@@ -303,7 +347,7 @@
+ 	int step, s;
+ 	u32 new_volt_mv, new_curr_ma;
+ 
+-	if (!READ_ONCE(cpm->auto_mode))
++	if (!READ_ONCE(cpm->auto_mode) || READ_ONCE(cpm->suspended))
+ 		return;
+ 
+ 	mutex_lock(&cpm->lock);
+@@ -312,15 +356,57 @@
+ 		goto resched;
+ 	sc8551_cpm_tcpm_get(cpm, POWER_SUPPLY_PROP_USB_TYPE, &usb_type);
+ 
++	/*
++	 * Every safety decision below needs fresh gauge data.  On a read
++	 * failure the pumps must not stay on.
++	 */
++	if (sc8551_cpm_gauge_get(cpm, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbat_uv) ||
++	    sc8551_cpm_gauge_get(cpm, POWER_SUPPLY_PROP_CURRENT_NOW, &ibat_ua) ||
++	    sc8551_cpm_gauge_get(cpm, POWER_SUPPLY_PROP_TEMP, &temp) ||
++	    sc8551_cpm_gauge_get(cpm, POWER_SUPPLY_PROP_CAPACITY, &soc)) {
++		if (!cpm->sensor_fault)
++			dev_warn(cpm->dev,
++				 "gauge read failed: pumps off, SMB5 fallback\n");
++		cpm->sensor_fault = true;
++		cpm->pps_tried = true;
++		sc8551_cpm_fallback_smb5(cpm, online, QCOM_SMB5_ICL);
++		goto resched;
++	}
++	if (cpm->sensor_fault) {
++		cpm->sensor_fault = false;
++		cpm->pps_tried = false;
++	}
++
++	if (temp >= cpm->cutoff_temp) {
++		if (!cpm->thermal_lock)
++			dev_warn(cpm->dev,
++				 "battery %d deci-degC >= cutoff %d: pumps off, SMB5 fallback\n",
++				 temp, cpm->cutoff_temp);
++		cpm->thermal_lock = true;
++		cpm->pps_tried = true;
++		sc8551_cpm_fallback_smb5(cpm, online, QCOM_SMB5_ICL_THERMAL);
++		goto resched;
++	}
++	if (cpm->thermal_lock) {
++		if (temp >= cpm->max_temp) {
++			sc8551_cpm_fallback_smb5(cpm, online,
++						 QCOM_SMB5_ICL_THERMAL);
++			goto resched;
++		}
++		cpm->thermal_lock = false;
++		cpm->pps_tried = false;
++		if (online != TCPM_PSY_OFFLINE)
++			sc8551_cpm_smb5_sync(cpm, true, QCOM_SMB5_ICL);
++		dev_info(cpm->dev,
++			 "battery %d deci-degC cooled below %d: fast charge allowed again\n",
++			 temp, cpm->max_temp);
++	}
++
+ 	/* ---- automatic attach / detach state machine ---- */
+ 	if (online == TCPM_PSY_OFFLINE) {
+-		if (cpm->cp_on) {
+-			sc8551_cpm_cp_apply(cpm, false);
+-			cpm->master_on = false;
+-			cpm->slave_on = false;
+-		}
++		sc8551_cpm_pump_off(cpm);
+ 		if (cpm->smb5_stopped) {
+-			sc8551_cpm_smb5_sync(cpm, true);
++			sc8551_cpm_smb5_sync(cpm, true, QCOM_SMB5_ICL);
+ 			cpm->smb5_stopped = false;
+ 		}
+ 		cpm->pps_on = false;
+@@ -331,13 +417,30 @@
+ 		goto resched;
+ 	}
+ 
++	/*
++	 * Topoff hands the contract back to FIXED, so this re-arm check must
++	 * run before the FIXED branch returns.  Once the pack falls below the
++	 * recharge SOC for the dwell period, allow fast charge again.
++	 */
++	if (cpm->topoff &&
++	    soc <= (int)cpm->topoff_soc - SC8551_CPM_RECHARGE_DELTA &&
++	    time_after(jiffies, cpm->topoff_jiffies +
++		       msecs_to_jiffies(SC8551_CPM_TOPOFF_DWELL_MS))) {
++		cpm->topoff = false;
++		cpm->pps_tried = false;
++		cpm->target_fcc_ua = SC8551_CPM_FCC_START_UA;
++		dev_info(cpm->dev,
++			 "SOC %d%%: topoff dwell done, fast charge re-armed\n",
++			 soc);
++	}
++
+ 	if (online == TCPM_PSY_FIXED_ONLINE) {
+ 		/*
+ 		 * A PPS-capable partner is reported as PD_PPS even while the
+ 		 * fixed contract is active: switch to a PPS contract.  A
+ 		 * non-PPS source simply keeps the SMB5 direct path.
+ 		 */
+-		if (!cpm->topoff && !cpm->pps_tried &&
++		if (!cpm->topoff && !cpm->thermal_lock && !cpm->pps_tried &&
+ 		    sc8551_cpm_has_pps(usb_type)) {
+ 			if (!sc8551_cpm_tcpm_set(cpm, POWER_SUPPLY_PROP_ONLINE,
+ 					       TCPM_PSY_PPS_ONLINE)) {
+@@ -356,7 +459,7 @@
+ 	cpm->pps_tried = false;
+ 
+ 	if (!cpm->smb5_stopped) {
+-		sc8551_cpm_smb5_sync(cpm, false);
++		sc8551_cpm_smb5_sync(cpm, false, 0);
+ 		cpm->smb5_stopped = true;
+ 	}
+ 	if (cpm->cp_auto) {
+@@ -389,12 +492,6 @@
+ 	}
+ 
+ 	/* ---- closed-loop regulation ---- */
+-	if (sc8551_cpm_gauge_get(cpm, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbat_uv) ||
+-	    sc8551_cpm_gauge_get(cpm, POWER_SUPPLY_PROP_CURRENT_NOW, &ibat_ua) ||
+-	    sc8551_cpm_gauge_get(cpm, POWER_SUPPLY_PROP_TEMP, &temp) ||
+-	    sc8551_cpm_gauge_get(cpm, POWER_SUPPLY_PROP_CAPACITY, &soc))
+-		goto resched;
+-
+ 	charger_dev_get_vbus(cpm->cp_master, &vbus_uv);
+ 	charger_dev_get_ibus(cpm->cp_master, &ibus_m_ua);
+ 	charger_dev_get_ibus(cpm->cp_slave, &ibus_s_ua);
+@@ -411,6 +508,41 @@
+ 	ibat_ma = ibat_ua / 1000;
+ 	if (ibat_ma < 0)
+ 		ibat_ma = 0;
++	ibus_total_ma = (ibus_m_ua + ibus_s_ua) / 1000;
++
++	/*
++	 * A pump that was left enabled across a PD hard reset (or that
++	 * refused to start when the sagged VBAT made VBUS too high for
++	 * the 2:1 startup guard) reports CHG_EN=1 yet draws no current.
++	 * After two idle ticks, drop VBUS to the safe startup point and
++	 * re-arm the master on the next tick.
++	 */
++	if (cpm->cp_on && ibus_total_ma < 50) {
++		if (++cpm->no_ibus_ticks >= 2) {
++			u32 start_mv = SC8551_CPM_RES *
++				(u32)(vbat_mv + SC8551_CPM_MIN_HEADROOM_MV);
++
++			start_mv = clamp_t(u32, start_mv,
++					  cpm->min_pdo_uv / 1000,
++					  cpm->max_pdo_uv / 1000);
++			cpm->no_ibus_ticks = 0;
++			cpm->power_mw_smooth = 0;
++			cpm->lowp = false;
++			sc8551_cpm_pump_off(cpm);
++			if (!sc8551_cpm_tcpm_set(cpm,
++					POWER_SUPPLY_PROP_VOLTAGE_NOW,
++					start_mv * 1000)) {
++				cpm->req_volt_mv = start_mv;
++				cpm->last_req = jiffies;
++			}
++			dev_info(cpm->dev,
++				 "pumps idle (ibus %umA): restarting at %umV\n",
++				 ibus_total_ma, start_mv);
++			goto resched;
++		}
++	} else {
++		cpm->no_ibus_ticks = 0;
++	}
+ 
+ 	/*
+ 	 * Top-off handoff: before the cell reaches FV, stop the pumps and
+@@ -426,19 +558,33 @@
+ 		/* uV * uA = pW; /1e9 -> mW */
+ 		s64 power_mw = (s64)vbat_uv * ibat_ua / 1000000000;
+ 
+-		/* smooth over ~8 ticks so the pump's on/off bounce cannot
+-		 * restart the cutoff timer */
+-		cpm->power_mw_smooth = cpm->power_mw_smooth ?
+-			(cpm->power_mw_smooth * 7 + power_mw) / 8 : power_mw;
+-
+-		if (soc > SC8551_CPM_LOWP_SOC &&
+-		    cpm->power_mw_smooth < SC8551_CPM_LOWP_MW) {
+-			if (!cpm->lowp)
+-				cpm->lowp_jiffies = jiffies;
+-			cpm->lowp = true;
+-		} else if (soc <= SC8551_CPM_LOWP_SOC ||
+-			   cpm->power_mw_smooth > SC8551_CPM_LOWP_MW + 1000) {
++		/*
++		 * Only judge power collapse while the pumps are actually
++		 * driving the load: SMB5/5 V pre-charge below 8 W must not
++		 * arm the topoff timer before PPS starts.
++		 */
++		if (!cpm->cp_on) {
++			cpm->power_mw_smooth = 0;
+ 			cpm->lowp = false;
++		} else {
++			/*
++			 * Smooth over ~8 ticks so the pump's on/off bounce
++			 * cannot restart the cutoff timer.
++			 */
++			cpm->power_mw_smooth = cpm->power_mw_smooth ?
++				(cpm->power_mw_smooth * 7 + power_mw) / 8 :
++				power_mw;
++
++			if (soc > SC8551_CPM_LOWP_SOC &&
++			    cpm->power_mw_smooth < SC8551_CPM_LOWP_MW) {
++				if (!cpm->lowp)
++					cpm->lowp_jiffies = jiffies;
++				cpm->lowp = true;
++			} else if (soc <= SC8551_CPM_LOWP_SOC ||
++				   cpm->power_mw_smooth >
++				   SC8551_CPM_LOWP_MW + 1000) {
++				cpm->lowp = false;
++			}
+ 		}
+ 	}
+ 
+@@ -453,29 +599,8 @@
+ 			 "SOC %d%% (VBAT %dmV): handing CV/top-off back to SMB5\n",
+ 			 soc, vbat_mv);
+ 	}
+-	if (cpm->topoff && soc <= SC8551_CPM_RECHARGE_SOC &&
+-	    time_after(jiffies, cpm->topoff_jiffies +
+-		       msecs_to_jiffies(SC8551_CPM_TOPOFF_DWELL_MS))) {
+-		cpm->topoff = false;
+-		cpm->pps_tried = false;
+-		cpm->target_fcc_ua = SC8551_CPM_FCC_START_UA;
+-	}
+-
+ 	if (cpm->topoff) {
+-		if (cpm->cp_on) {
+-			sc8551_cpm_cp_apply(cpm, false);
+-			cpm->master_on = false;
+-			cpm->slave_on = false;
+-		}
+-		if (cpm->smb5_stopped) {
+-			sc8551_cpm_smb5_sync(cpm, true);
+-			cpm->smb5_stopped = false;
+-		}
+-		if (cpm->pps_on) {
+-			sc8551_cpm_tcpm_set(cpm, POWER_SUPPLY_PROP_ONLINE,
+-					  TCPM_PSY_FIXED_ONLINE);
+-			cpm->pps_on = false;
+-		}
++		sc8551_cpm_fallback_smb5(cpm, online, QCOM_SMB5_ICL);
+ 		goto resched;
+ 	}
+ 
+@@ -493,7 +618,6 @@
+ 	}
+ 	target_fcc_ma = cpm->target_fcc_ua / 1000;
+ 
+-	ibus_total_ma = (ibus_m_ua + ibus_s_ua) / 1000;
+ 	ibus_limit_ma = min(target_fcc_ma / SC8551_CPM_RES +
+ 			    SC8551_CPM_IBUS_GAP_MA,
+ 			    cpm->max_ibus_ua / 1000);
+@@ -570,11 +694,32 @@
+ 		 * falls.
+ 		 */
+ 		u32 cap_mv = SC8551_CPM_RES * (u32)fv_mv + 2 * drop_mv;
++		u32 actual_vbus_mv = vbus_uv / 1000;
+ 
+ 		if (step >= 0 && new_volt_mv < min_oper_mv)
+ 			new_volt_mv = min_oper_mv;
+-		if (new_volt_mv > cap_mv)
++
++		/*
++		 * Limit the VBUS actually reaching the pumps, not the PPS
++		 * request: cable/input drop sits between the two.  Capping
++		 * the request made a current dip lower the cap and lock the
++		 * loop at ~5 A (observed 2026-12-19).
++		 */
++		if (actual_vbus_mv > cap_mv) {
++			u32 excess_mv = actual_vbus_mv - cap_mv;
++
++			if (excess_mv > 100)
++				step = min(step, -5);
++			else if (excess_mv > 20)
++				step = min(step, -2);
++			else
++				step = min(step, -1);
++			new_volt_mv = cpm->req_volt_mv +
++				      step * SC8551_CPM_STEP_MV;
++		} else if (!actual_vbus_mv && new_volt_mv > cap_mv) {
++			/* No measured VBUS: keep the request-side cap. */
+ 			new_volt_mv = cap_mv;
++		}
+ 		if (vmax_uv > 0 && new_volt_mv > (u32)vmax_uv / 1000)
+ 			new_volt_mv = (u32)vmax_uv / 1000;
+ 		new_volt_mv = clamp_t(u32, new_volt_mv,
+@@ -584,6 +729,26 @@
+ 
+ 	new_curr_ma = ibus_limit_ma;
+ 
++	/*
++	 * A PPS hard reset makes TCPM revert its live current limit to
++	 * the old fixed contract (3 A) while this driver still caches
++	 * the requested PPS current.  Re-assert the current whenever
++	 * the live contract disagrees, and do it before the voltage
++	 * request so the latter carries the restored operating current.
++	 */
++	{
++		int live_curr_ua = 0;
++		bool reassert = new_curr_ma != cpm->req_curr_ma;
++
++		if (!sc8551_cpm_tcpm_get(cpm, POWER_SUPPLY_PROP_CURRENT_NOW,
++					 &live_curr_ua) &&
++		    live_curr_ua != (int)(new_curr_ma * 1000))
++			reassert = true;
++		if (reassert &&
++		    !sc8551_cpm_tcpm_set(cpm, POWER_SUPPLY_PROP_CURRENT_NOW,
++					 new_curr_ma * 1000))
++			cpm->req_curr_ma = new_curr_ma;
++	}
+ 	if (new_volt_mv != cpm->req_volt_mv ||
+ 	    time_after(jiffies, cpm->last_req +
+ 		       msecs_to_jiffies(SC8551_CPM_KEEPALIVE_MS))) {
+@@ -593,15 +758,10 @@
+ 			cpm->last_req = jiffies;
+ 		}
+ 	}
+-	if (new_curr_ma != cpm->req_curr_ma) {
+-		if (!sc8551_cpm_tcpm_set(cpm, POWER_SUPPLY_PROP_CURRENT_NOW,
+-				       new_curr_ma * 1000))
+-			cpm->req_curr_ma = new_curr_ma;
+-	}
+ 
+ resched:
+ 	mutex_unlock(&cpm->lock);
+-	if (READ_ONCE(cpm->auto_mode))
++	if (READ_ONCE(cpm->auto_mode) && !READ_ONCE(cpm->suspended))
+ 		schedule_delayed_work(&cpm->reg_work,
+ 				      msecs_to_jiffies(SC8551_CPM_REG_MS));
+ }
+@@ -645,6 +805,17 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(sc8551_cpm_caps);
+ 
++static int sc8551_cpm_thermal_show(struct seq_file *s, void *unused)
++{
++	struct sc8551_cpm *cpm = s->private;
++
++	seq_printf(s, "max_temp=%d cutoff_temp=%d lock=%d sensor_fault=%d\n",
++		   READ_ONCE(cpm->max_temp), READ_ONCE(cpm->cutoff_temp),
++		   READ_ONCE(cpm->thermal_lock), READ_ONCE(cpm->sensor_fault));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(sc8551_cpm_thermal);
++
+ static int sc8551_cpm_pps_get(void *data, u64 *val)
+ {
+ 	struct sc8551_cpm *cpm = data;
+@@ -835,6 +1006,47 @@
+ DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_topoff_fops, sc8551_cpm_topoff_get,
+ 			 sc8551_cpm_topoff_set, "%llu\n");
+ 
++static int sc8551_cpm_max_temp_get(void *data, u64 *val)
++{
++	struct sc8551_cpm *cpm = data;
++
++	*val = cpm->max_temp;
++	return 0;
++}
++
++static int sc8551_cpm_max_temp_set(void *data, u64 val)
++{
++	struct sc8551_cpm *cpm = data;
++
++	if (val > 1000)
++		return -EINVAL;
++	cpm->max_temp = val;
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_max_temp_fops, sc8551_cpm_max_temp_get,
++			 sc8551_cpm_max_temp_set, "%llu\n");
++
++static int sc8551_cpm_cutoff_temp_get(void *data, u64 *val)
++{
++	struct sc8551_cpm *cpm = data;
++
++	*val = cpm->cutoff_temp;
++	return 0;
++}
++
++static int sc8551_cpm_cutoff_temp_set(void *data, u64 val)
++{
++	struct sc8551_cpm *cpm = data;
++
++	if (val > 1000)
++		return -EINVAL;
++	cpm->cutoff_temp = val;
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_cutoff_temp_fops,
++			 sc8551_cpm_cutoff_temp_get,
++			 sc8551_cpm_cutoff_temp_set, "%llu\n");
++
+ static int sc8551_cpm_smb5_get(void *data, u64 *val)
+ {
+ 	struct sc8551_cpm *cpm = data;
+@@ -854,7 +1066,7 @@
+ 	int ret;
+ 
+ 	mutex_lock(&cpm->lock);
+-	ret = sc8551_cpm_smb5_sync(cpm, !!val);
++	ret = sc8551_cpm_smb5_sync(cpm, !!val, QCOM_SMB5_ICL);
+ 	mutex_unlock(&cpm->lock);
+ 
+ 	return ret;
+@@ -956,6 +1168,10 @@
+ 			    &sc8551_cpm_fcc_fops);
+ 	debugfs_create_file("topoff_soc", 0600, cpm->dbgfs, cpm,
+ 			    &sc8551_cpm_topoff_fops);
++	debugfs_create_file("max_temp", 0600, cpm->dbgfs, cpm,
++			    &sc8551_cpm_max_temp_fops);
++	debugfs_create_file("cutoff_temp", 0600, cpm->dbgfs, cpm,
++			    &sc8551_cpm_cutoff_temp_fops);
+ 	debugfs_create_file("smb5", 0600, cpm->dbgfs, cpm,
+ 			    &sc8551_cpm_smb5_fops);
+ 	debugfs_create_file("cp", 0600, cpm->dbgfs, cpm,
+@@ -966,6 +1182,8 @@
+ 			    &sc8551_cpm_cp_slave_fops);
+ 	debugfs_create_file("faults", 0400, cpm->dbgfs, cpm,
+ 			    &sc8551_cpm_faults_fops);
++	debugfs_create_file("thermal", 0400, cpm->dbgfs, cpm,
++			    &sc8551_cpm_thermal_fops);
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -1004,7 +1222,7 @@
+ 	cpm->fv_ffc_uv = 4480000;
+ 	cpm->charge_fcc_ua = min(cpm->max_fcc_ua, 6000000U);
+ 	cpm->cable_r_mohm = 350;
+-	cpm->max_temp = 450;
++	cpm->max_temp = 500;
+ 	cpm->topoff_soc = SC8551_CPM_TOPOFF_SOC;
+ 	device_property_read_u32(dev, "topoff-soc-percent", &cpm->topoff_soc);
+ 	device_property_read_u32(dev, "constant-charge-voltage-microvolt",
+@@ -1016,11 +1234,19 @@
+ 	device_property_read_u32(dev, "cable-resistance-milliohm",
+ 				 &cpm->cable_r_mohm);
+ 	{
+-		u32 max_temp = (u32)cpm->max_temp;
++		u32 max_temp = cpm->max_temp;
++		u32 cutoff_temp;
+ 
+ 		device_property_read_u32(dev, "max-temp-decidegrees",
+ 					 &max_temp);
+ 		cpm->max_temp = max_temp;
++		/* Hard cutoff defaults 5 C above the throttle threshold. */
++		cutoff_temp = cpm->max_temp + 50;
++		device_property_read_u32(dev, "cutoff-temp-decidegrees",
++					 &cutoff_temp);
++		if (cutoff_temp <= (u32)cpm->max_temp)
++			cutoff_temp = cpm->max_temp + 50;
++		cpm->cutoff_temp = cutoff_temp;
+ 	}
+ 
+ 	cpm->tcpm = devm_power_supply_get_by_reference(dev, "power-supplies");
+@@ -1079,15 +1305,46 @@
+ {
+ 	struct sc8551_cpm *cpm = platform_get_drvdata(pdev);
+ 
++	WRITE_ONCE(cpm->suspended, true);
+ 	cpm->auto_mode = false;
+ 	cancel_delayed_work_sync(&cpm->reg_work);
+ 	sc8551_cpm_keepalive_stop(cpm);
+ 	mutex_lock(&cpm->lock);
+-	sc8551_cpm_cp_apply(cpm, false);
++	sc8551_cpm_fallback_smb5(cpm, TCPM_PSY_FIXED_ONLINE, QCOM_SMB5_ICL);
+ 	mutex_unlock(&cpm->lock);
+ 	debugfs_remove_recursive(cpm->dbgfs);
+ }
+ 
++static int sc8551_cpm_suspend(struct device *dev)
++{
++	struct sc8551_cpm *cpm = dev_get_drvdata(dev);
++
++	WRITE_ONCE(cpm->suspended, true);
++	cancel_delayed_work_sync(&cpm->reg_work);
++	sc8551_cpm_keepalive_stop(cpm);
++	mutex_lock(&cpm->lock);
++	sc8551_cpm_fallback_smb5(cpm, TCPM_PSY_FIXED_ONLINE, QCOM_SMB5_ICL);
++	cpm->pps_tried = true;
++	mutex_unlock(&cpm->lock);
++	return 0;
++}
++
++static int sc8551_cpm_resume(struct device *dev)
++{
++	struct sc8551_cpm *cpm = dev_get_drvdata(dev);
++
++	WRITE_ONCE(cpm->suspended, false);
++	mutex_lock(&cpm->lock);
++	cpm->pps_tried = false;
++	mutex_unlock(&cpm->lock);
++	if (READ_ONCE(cpm->auto_mode))
++		schedule_delayed_work(&cpm->reg_work, 0);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(sc8551_cpm_pm_ops, sc8551_cpm_suspend,
++				sc8551_cpm_resume);
++
+ static const struct of_device_id sc8551_cpm_of_match[] = {
+ 	{ .compatible = "xiaomi,sc8551-cp-manager" },
+ 	{}
+@@ -1098,6 +1355,7 @@
+ 	.driver = {
+ 		.name = "sc8551-cp-manager",
+ 		.of_match_table = sc8551_cpm_of_match,
++		.pm = pm_sleep_ptr(&sc8551_cpm_pm_ops),
+ 	},
+ 	.probe = sc8551_cpm_probe,
+ 	.remove = sc8551_cpm_remove,
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -355,6 +355,9 @@
+ #define AICL_RERUN_TIME_3_SECS				0
+ #define AICL_RERUN_TIME_12_SECS				1
+ 
++#define MISC_AICL_CMD					0x680
++#define MISC_AICL_CMD_MASK				GENMASK(1, 0)
++
+ #define STAT_CFG					0x690
+ #define STAT_SW_OVERRIDE_VALUE_BIT			BIT(7)
+ #define STAT_SW_OVERRIDE_CFG_BIT			BIT(6)
+@@ -646,7 +649,14 @@
+ static inline int smb_get_current_limit(struct smb_chip *chip,
+ 					 unsigned int *val)
+ {
+-	int rc = regmap_read(chip->regmap, chip->base + chip->icl_status, val);
++	int rc;
++
++	if (chip->gen == SMB5)
++		rc = regmap_read(chip->regmap,
++				 chip->base + USBIN_CURRENT_LIMIT_CFG, val);
++	else
++		rc = regmap_read(chip->regmap, chip->base + chip->icl_status,
++				 val);
+ 
+ 	if (rc >= 0)
+ 		*val *= chip->icl_step_ua;
+@@ -656,6 +666,7 @@
+ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
+ {
+ 	unsigned char val_raw;
++	int rc;
+ 
+ 	if (val > chip->icl_max_ua) {
+ 		dev_err(chip->dev,
+@@ -665,8 +676,39 @@
+ 	}
+ 	val_raw = val / chip->icl_step_ua;
+ 
+-	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
+-			    val_raw);
++	if (chip->gen != SMB5)
++		return regmap_write(chip->regmap,
++				    chip->base + USBIN_CURRENT_LIMIT_CFG,
++				    val_raw);
++
++	/*
++	 * On SMB5 the hardware AICL loop owns the live USBIN limit and
++	 * overrides USBIN_CURRENT_LIMIT_CFG.  To make a software limit
++	 * stick (including the charge-pump thermal fallback and fast
++	 * top-off handoff), cancel a pending AICL run, disable AICL,
++	 * program the static limit, then latch the software override so
++	 * APSD re-runs cannot replace it.
++	 */
++	rc = regmap_update_bits(chip->regmap, chip->base + MISC_AICL_CMD,
++				MISC_AICL_CMD_MASK, 0);
++	if (rc)
++		return rc;
++	rc = regmap_write(chip->regmap, chip->base + USBIN_AICL_OPTIONS_CFG,
++			  0);
++	if (rc)
++		return rc;
++	rc = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
++			  val_raw);
++	if (rc)
++		return rc;
++	rc = regmap_update_bits(chip->regmap, chip->base + CMD_ICL_OVERRIDE,
++				ICL_OVERRIDE_BIT, ICL_OVERRIDE_BIT);
++	if (rc)
++		return rc;
++
++	return regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
++				  ICL_OVERRIDE_AFTER_APSD_BIT,
++				  ICL_OVERRIDE_AFTER_APSD_BIT);
+ }
+ 
+ static void smb_status_change_work(struct work_struct *work)
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
+@@ -62,10 +62,11 @@
+ 		gauge-supply = <&dual_fuelgauge>;
+ 		constant-charge-voltage-microvolt = <4450000>;
+ 		constant-charge-voltage-ffc-microvolt = <4550000>;
+-		topoff-soc-percent = <85>;
++		topoff-soc-percent = <80>;
+ 		charge-fcc-microamp = <10000000>;
+ 		cable-resistance-milliohm = <350>;
+-		max-temp-decidegrees = <480>;
++		/* 50.0 C throttle, +5 C hard cutoff (driver default). */
++		max-temp-decidegrees = <500>;
+ 		max-vbus-microvolt = <12000000>;
+ 		max-ibus-microamp = <6200000>;
+ 		max-fcc-microamp = <12400000>;

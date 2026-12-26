@@ -1,0 +1,60 @@
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -113,7 +113,7 @@
+ 				SNDRV_PCM_INFO_INTERLEAVED |
+ 				SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME),
+ 	.formats =              (SNDRV_PCM_FMTBIT_S16_LE |
+-				SNDRV_PCM_FMTBIT_S24_LE),
++				SNDRV_PCM_FMTBIT_S32_LE),
+ 	.rates =                SNDRV_PCM_RATE_8000_192000,
+ 	.rate_min =             8000,
+ 	.rate_max =             192000,
+@@ -139,7 +139,7 @@
+ 				  SNDRV_PCM_RATE_176400 |		\
+ 				  SNDRV_PCM_RATE_192000),		\
+ 			.formats = (SNDRV_PCM_FMTBIT_S16_LE |		\
+-					SNDRV_PCM_FMTBIT_S24_LE),	\
++					SNDRV_PCM_FMTBIT_S32_LE),	\
+ 			.channels_min = 1,				\
+ 			.channels_max = 8,				\
+ 			.rate_min =     8000,				\
+@@ -507,6 +507,13 @@
+ 		prtd->bits_per_sample = 16;
+ 		break;
+ 	case SNDRV_PCM_FORMAT_S24_LE:
++	case SNDRV_PCM_FORMAT_S32_LE:
++		/*
++		 * The QDSP ASM reads 24-bit samples from the MSB 24 bits of each
++		 * 32-bit word.  S32_LE is exposed to userspace instead of S24_LE
++		 * because ALSA S24_LE is right-aligned (low 24 bits valid), which
++		 * the DSP misinterprets.  Keep S24_LE for capture streams.
++		 */
+ 		prtd->bits_per_sample = 24;
+ 		break;
+ 	}
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -161,13 +161,18 @@
+ 
+ 	rate->min = rate->max = 48000;
+ 	channels->min = channels->max = 2;
+-	/* The elish speaker TDM link must keep the FE sample format.  The
+-	 * CS35L41 amplifiers consume the same 24-bit words that the FE
+-	 * (ASM/ADM) produces; forcing S16_LE here truncated the stream and
+-	 * dropped the speaker level by ~40 dB.
++	/* The elish speaker TDM link consumes 24-bit MSB-aligned words.  The
++	 * FE exposes S32_LE because QDSP ASM interprets the high 24 bits of
++	 * each 32-bit word, whereas ALSA S24_LE is right-aligned and was
++	 * effectively silent.  Keep the TDM/CS35L41 BE in its native S24_LE
++	 * (32-bit ASP width, 24-bit word length) configuration.
+ 	 */
+-	if (cpu_dai->id != TERTIARY_TDM_RX_0)
++	if (cpu_dai->id == TERTIARY_TDM_RX_0) {
++		if (snd_mask_test_format(fmt, SNDRV_PCM_FORMAT_S32_LE))
++			snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S24_LE);
++	} else {
+ 		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
++	}
+ 
+ 	return 0;
+ }

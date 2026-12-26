@@ -1,0 +1,11 @@
+[Unit]
+Description=Apply stock elish display color profile on first graphical session
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/elish-display-color apply --if-unset --wait 15
+
+[Install]
+WantedBy=graphical-session.target

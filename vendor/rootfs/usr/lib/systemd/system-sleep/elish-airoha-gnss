@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Keep the Airoha GNSS powered off while suspended and restart it on resume.
+
+case "$1" in
+pre)
+	systemctl stop elish-airoha-gnss.service || true
+	;;
+post)
+	systemctl start --no-block elish-airoha-gnss.service || true
+	;;
+esac

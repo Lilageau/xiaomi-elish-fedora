@@ -1,0 +1,45 @@
+--- a/sound/soc/codecs/cs35l41.c
++++ b/sound/soc/codecs/cs35l41.c
+@@ -25,6 +25,22 @@
+ 
+ #include "cs35l41.h"
+ 
++/*
++ * elish: the runtime hibernate cycle is broken.  Once the DSP firmware is
++ * loaded and the autosuspend timer (3s) fires, the mailbox wake handshake
++ * intermittently fails ("Wake failed, re-enter hibernate: -42"), leaving the
++ * amplifier half-asleep; subsequent GLOBAL_EN writes never complete and
++ * PUP_DONE is never raised, so every PUP attempt times out (-110).
++ *
++ * Default to skipping hibernate entirely: the DSP stays loaded and the
++ * register cache stays live.  Idle cost is a few mW per amplifier; the
++ * power-up handshake becomes deterministic.  Pass no_hibernate=false to
++ * restore upstream behaviour.
++ */
++static bool no_hibernate = true;
++module_param(no_hibernate, bool, 0444);
++MODULE_PARM_DESC(no_hibernate, "Skip runtime hibernate (broken wake handshake on elish)");
++
+ static const char * const cs35l41_supplies[CS35L41_NUM_SUPPLIES] = {
+ 	"VA",
+ 	"VP",
+@@ -1418,6 +1434,9 @@
+ 
+ 	dev_dbg(cs35l41->dev, "Runtime suspend\n");
+ 
++	if (no_hibernate)
++		return 0;
++
+ 	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running)
+ 		return 0;
+ 
+@@ -1437,6 +1456,9 @@
+ 
+ 	dev_dbg(cs35l41->dev, "Runtime resume\n");
+ 
++	if (no_hibernate)
++		return 0;
++
+ 	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running)
+ 		return 0;
+ 

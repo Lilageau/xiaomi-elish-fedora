@@ -1,0 +1,15 @@
+[Unit]
+Description=Elish charging control backend
+After=dbus.service sys-kernel-debug.mount local-fs.target
+Wants=sys-kernel-debug.mount
+
+[Service]
+Type=dbus
+BusName=org.elish.ChargeControl
+ExecStart=/usr/local/bin/elish-charge-control
+ExecReload=/usr/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

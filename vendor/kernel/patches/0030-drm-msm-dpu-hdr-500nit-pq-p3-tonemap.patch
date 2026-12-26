@@ -1,0 +1,293 @@
+Subject: [PATCH] drm/msm/dpu: default ST.2084 HDR to 500 nit PQ->P3 tone map
+
+Add a calibrated ST.2084 PQ -> 500 cd/m^2 sRGB LUT (1:1 up to 420 nit
+with a smooth exponential shoulder to 500 nit) and a BT.2020 -> Display
+P3 (D65) PCC matrix matching the stock elish panel capability.  Default
+hdr_curve to 4 (auto) and gate it on both BT2020_RGB colorspace and an
+ST.2084 HDR_OUTPUT_METADATA infoframe so GNOME bt2100 tone-maps cleanly
+in hardware while SDR and Denial sRGB-signaled HDR stay untouched.  In
+auto mode (hdr_curve=4), override a lingering compositor GAMMA_LUT blob
+(observed with Mutter 51.2) so DSPP_GC always receives dpu_hdr_pq_500.
+
+Because DSPP PCC runs before GC on SM8250, applying a linear-light
+BT.2020->P3 matrix directly to non-linear ST.2084 PQ pixels distorts
+saturated colors.  Gate HDR PCC behind a runtime module parameter
+msm.hdr_pcc (0 off [default], 1 BT.2020->P3, 2 BT.2020->BT.709) and
+pack it into hdr_programmed_curve so live sysfs toggles take effect.
+---
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -11,6 +11,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/ktime.h>
+ #include <linux/bits.h>
++#include <linux/hdmi.h>
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_blend.h>
+@@ -802,6 +803,96 @@
+  * actually encodes PQ. Selection:
+  * 0 off, 1 SDR white at 100 nit, 2 at 203 nit, 3 inverted (diagnostic).
+  */
++/* PQ (ST.2084) -> 500 cd/m^2 sRGB panel (1:1 to 420 nit, smooth shoulder). */
++static const u16 dpu_hdr_pq_500[PGC_TBL_LEN * 2] = {
++	0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 4, 4,
++	5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 17, 19,
++	20, 22, 24, 26, 28, 30, 32, 34, 37, 39, 42, 44,
++	47, 50, 53, 56, 59, 62, 65, 69, 73, 76, 80, 84,
++	88, 92, 97, 101, 105, 110, 115, 120, 125, 130, 136, 141,
++	147, 153, 158, 165, 171, 177, 184, 190, 197, 204, 212, 219,
++	226, 234, 242, 250, 258, 267, 275, 284, 293, 303, 312, 321,
++	331, 341, 352, 362, 373, 383, 394, 406, 417, 429, 441, 453,
++	466, 478, 491, 504, 518, 531, 545, 560, 574, 589, 604, 619,
++	634, 650, 666, 683, 699, 716, 734, 751, 769, 787, 806, 824,
++	844, 863, 883, 903, 923, 944, 965, 987, 1008, 1031, 1053, 1076,
++	1099, 1123, 1147, 1171, 1196, 1221, 1247, 1273, 1299, 1326, 1353, 1381,
++	1409, 1437, 1466, 1495, 1525, 1555, 1586, 1617, 1649, 1681, 1713, 1746,
++	1780, 1814, 1848, 1883, 1919, 1955, 1991, 2028, 2066, 2104, 2142, 2182,
++	2221, 2262, 2302, 2344, 2386, 2428, 2472, 2515, 2560, 2605, 2650, 2696,
++	2741, 2786, 2832, 2878, 2924, 2970, 3016, 3063, 3110, 3156, 3203, 3251,
++	3298, 3345, 3393, 3441, 3489, 3537, 3585, 3633, 3682, 3731, 3780, 3829,
++	3878, 3928, 3977, 4027, 4077, 4127, 4177, 4228, 4279, 4329, 4380, 4432,
++	4483, 4534, 4586, 4638, 4690, 4742, 4795, 4847, 4900, 4953, 5006, 5060,
++	5113, 5167, 5221, 5275, 5329, 5383, 5438, 5493, 5548, 5603, 5658, 5714,
++	5770, 5826, 5882, 5938, 5995, 6051, 6108, 6165, 6222, 6280, 6338, 6395,
++	6454, 6512, 6570, 6629, 6688, 6747, 6806, 6866, 6925, 6985, 7045, 7106,
++	7166, 7227, 7288, 7349, 7410, 7472, 7533, 7595, 7657, 7720, 7782, 7845,
++	7908, 7971, 8035, 8098, 8162, 8226, 8291, 8355, 8420, 8485, 8550, 8615,
++	8681, 8747, 8813, 8879, 8946, 9012, 9079, 9146, 9214, 9281, 9349, 9417,
++	9486, 9554, 9623, 9692, 9761, 9831, 9901, 9970, 10041, 10111, 10182, 10253,
++	10324, 10395, 10467, 10539, 10611, 10683, 10756, 10829, 10902, 10975, 11049, 11122,
++	11197, 11271, 11345, 11420, 11495, 11571, 11646, 11722, 11798, 11875, 11951, 12028,
++	12105, 12183, 12260, 12338, 12416, 12495, 12573, 12652, 12732, 12811, 12891, 12971,
++	13051, 13132, 13213, 13294, 13375, 13457, 13539, 13621, 13704, 13786, 13869, 13953,
++	14036, 14120, 14204, 14289, 14374, 14459, 14544, 14630, 14716, 14802, 14888, 14975,
++	15062, 15149, 15237, 15325, 15413, 15502, 15590, 15680, 15769, 15859, 15949, 16039,
++	16130, 16221, 16312, 16403, 16495, 16588, 16680, 16773, 16866, 16959, 17053, 17147,
++	17241, 17336, 17431, 17526, 17622, 17718, 17814, 17911, 18008, 18105, 18203, 18301,
++	18399, 18497, 18596, 18696, 18795, 18895, 18995, 19096, 19197, 19298, 19400, 19502,
++	19604, 19706, 19809, 19913, 20016, 20120, 20225, 20330, 20435, 20540, 20646, 20752,
++	20858, 20965, 21073, 21180, 21288, 21396, 21505, 21614, 21723, 21833, 21943, 22054,
++	22165, 22276, 22388, 22500, 22612, 22725, 22838, 22951, 23065, 23180, 23294, 23409,
++	23525, 23641, 23757, 23874, 23991, 24108, 24226, 24344, 24463, 24582, 24701, 24821,
++	24941, 25062, 25183, 25304, 25426, 25548, 25671, 25794, 25918, 26042, 26166, 26291,
++	26416, 26541, 26668, 26794, 26921, 27048, 27176, 27304, 27433, 27562, 27691, 27821,
++	27952, 28082, 28214, 28345, 28478, 28610, 28743, 28877, 29011, 29145, 29280, 29415,
++	29551, 29687, 29824, 29961, 30099, 30237, 30376, 30515, 30654, 30794, 30935, 31075,
++	31217, 31359, 31501, 31644, 31787, 31931, 32076, 32220, 32366, 32512, 32658, 32805,
++	32952, 33100, 33248, 33397, 33546, 33696, 33847, 33997, 34149, 34301, 34453, 34606,
++	34760, 34914, 35068, 35223, 35379, 35535, 35691, 35849, 36006, 36165, 36323, 36483,
++	36643, 36803, 36964, 37126, 37288, 37450, 37614, 37777, 37942, 38107, 38272, 38438,
++	38605, 38772, 38940, 39108, 39277, 39446, 39616, 39787, 39958, 40130, 40302, 40475,
++	40649, 40823, 40998, 41173, 41349, 41526, 41703, 41881, 42060, 42239, 42418, 42599,
++	42780, 42961, 43143, 43326, 43510, 43694, 43878, 44064, 44250, 44436, 44624, 44812,
++	45000, 45189, 45379, 45570, 45761, 45953, 46145, 46339, 46533, 46727, 46922, 47118,
++	47315, 47512, 47710, 47909, 48108, 48308, 48509, 48710, 48912, 49115, 49319, 49523,
++	49728, 49934, 50140, 50347, 50555, 50764, 50973, 51183, 51394, 51605, 51818, 52031,
++	52244, 52459, 52674, 52890, 53107, 53324, 53542, 53762, 53981, 54202, 54423, 54645,
++	54868, 55092, 55316, 55542, 55768, 55995, 56222, 56451, 56680, 56910, 57141, 57373,
++	57605, 57839, 58073, 58308, 58543, 58780, 59018, 59256, 59495, 59735, 59976, 60218,
++	60460, 60704, 60942, 61169, 61387, 61595, 61794, 61984, 62166, 62339, 62505, 62663,
++	62814, 62958, 63096, 63227, 63352, 63471, 63584, 63692, 63795, 63892, 63985, 64074,
++	64158, 64238, 64313, 64385, 64453, 64518, 64579, 64637, 64692, 64744, 64793, 64840,
++	64884, 64925, 64965, 65002, 65036, 65069, 65100, 65129, 65157, 65182, 65207, 65229,
++	65251, 65271, 65289, 65307, 65324, 65339, 65353, 65367, 65379, 65391, 65402, 65412,
++	65422, 65430, 65439, 65446, 65453, 65460, 65466, 65472, 65477, 65482, 65486, 65490,
++	65494, 65498, 65501, 65504, 65507, 65509, 65512, 65514, 65516, 65517, 65519, 65521,
++	65522, 65523, 65524, 65525, 65526, 65527, 65528, 65529, 65529, 65530, 65530, 65531,
++	65531, 65532, 65532, 65532, 65533, 65533, 65533, 65533, 65534, 65534, 65534, 65534,
++	65534, 65534, 65534, 65534, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
++	65535, 65535, 65535, 65535,
++};
++
+ static const u16 dpu_hdr_pq_100[PGC_TBL_LEN * 2] = {
+ 	0, 0, 1, 2, 4, 5, 7, 10, 12, 15, 19, 22,
+ 	26, 31, 35, 40, 45, 51, 57, 63, 70, 77, 85, 93,
+@@ -1069,10 +1160,15 @@
+ 	192, 128, 64, 0,
+ };
+ 
+-static unsigned int hdr_curve;
++static unsigned int hdr_curve = 4;
+ module_param(hdr_curve, uint, 0644);
+ MODULE_PARM_DESC(hdr_curve,
+-		 "0 off, 1 PQ to SDR at 100 nit, 2 at 203 nit, 3 inverted");
++		 "0 off, 1 PQ 100 nit, 2 PQ 203 nit, 3 inverted, 4 auto 500 nit P3");
++
++static unsigned int hdr_pcc;
++module_param(hdr_pcc, uint, 0644);
++MODULE_PARM_DESC(hdr_pcc,
++		 "HDR PCC matrix: 0 off (default), 1 BT.2020->P3, 2 BT.2020->BT.709");
+ 
+ /* BT.2020 -> BT.709 (D65) in S31.32 sign-magnitude, struct drm_color_ctm */
+ static const u64 dpu_hdr_bt2020_to_bt709[9] = {
+@@ -1081,6 +1177,26 @@
+ 	BIT_ULL(63) | 78168405ULL, BIT_ULL(63) | 432073710ULL, 4804779914ULL,
+ };
+ 
++/* BT.2020 -> Display P3 (D65) in S31.32 sign-magnitude */
++static const u64 dpu_hdr_bt2020_to_p3[9] = {
++	5770625086ULL, BIT_ULL(63) | 1211952944ULL, BIT_ULL(63) | 263704846ULL,
++	BIT_ULL(63) | 280450953ULL, 4620474470ULL, BIT_ULL(63) | 45056220ULL,
++	12119511ULL, BIT_ULL(63) | 84174966ULL, 4367022751ULL,
++};
++
++static bool dpu_crtc_conn_is_st2084(const struct drm_connector_state *cs)
++{
++	const struct hdr_output_metadata *meta;
++
++	if (!cs->hdr_output_metadata ||
++	    cs->hdr_output_metadata->length < sizeof(*meta))
++		return false;
++
++	meta = cs->hdr_output_metadata->data;
++	return meta->metadata_type == HDMI_STATIC_METADATA_TYPE1 &&
++	       meta->hdmi_metadata_type1.eotf == HDMI_EOTF_SMPTE_ST2084;
++}
++
+ static bool dpu_crtc_hdr_tone_map_needed(struct drm_crtc *crtc,
+ 					 struct drm_atomic_commit *state)
+ {
+@@ -1105,7 +1221,8 @@
+ 		conn_state = connector->state;
+ 		if (!conn_state || conn_state->crtc != crtc)
+ 			continue;
+-		if (conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB) {
++		if (conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB &&
++		    (hdr_curve != 4 || dpu_crtc_conn_is_st2084(conn_state))) {
+ 			needed = true;
+ 			break;
+ 		}
+@@ -1122,6 +1239,8 @@
+ 		return dpu_hdr_pq_203;
+ 	case 3:
+ 		return dpu_hdr_lut_invert;
++	case 4:
++		return dpu_hdr_pq_500;
+ 	default:
+ 		return dpu_hdr_pq_100;
+ 	}
+@@ -1129,17 +1248,20 @@
+ 
+ static void _dpu_crtc_get_pcc_coeff_hdr(struct dpu_hw_pcc_cfg *cfg)
+ {
++	const u64 *m = hdr_pcc == 2 ? dpu_hdr_bt2020_to_bt709 :
++				      dpu_hdr_bt2020_to_p3;
++
+ 	memset(cfg, 0, sizeof(*cfg));
+ 
+-	cfg->r.r = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[0]);
+-	cfg->r.g = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[1]);
+-	cfg->r.b = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[2]);
+-	cfg->g.r = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[3]);
+-	cfg->g.g = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[4]);
+-	cfg->g.b = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[5]);
+-	cfg->b.r = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[6]);
+-	cfg->b.g = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[7]);
+-	cfg->b.b = dpu_crtc_convert_s3_15(dpu_hdr_bt2020_to_bt709[8]);
++	cfg->r.r = dpu_crtc_convert_s3_15(m[0]);
++	cfg->r.g = dpu_crtc_convert_s3_15(m[1]);
++	cfg->r.b = dpu_crtc_convert_s3_15(m[2]);
++	cfg->g.r = dpu_crtc_convert_s3_15(m[3]);
++	cfg->g.g = dpu_crtc_convert_s3_15(m[4]);
++	cfg->g.b = dpu_crtc_convert_s3_15(m[5]);
++	cfg->b.r = dpu_crtc_convert_s3_15(m[6]);
++	cfg->b.g = dpu_crtc_convert_s3_15(m[7]);
++	cfg->b.b = dpu_crtc_convert_s3_15(m[8]);
+ }
+ 
+ static void _dpu_crtc_fill_gc_lut_hdr(struct dpu_hw_gc_lut *gc_lut)
+@@ -1224,7 +1346,8 @@
+ 	struct dpu_hw_ctl *ctl;
+ 	struct dpu_hw_dspp *dspp;
+ 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+-	bool hdr, hdr_changed;
++	bool hdr, hdr_changed, hdr_use_gc;
++	u32 hdr_key;
+ 	int i;
+ 
+ 	/*
+@@ -1234,17 +1357,22 @@
+ 	 * per mixer for each frame.
+ 	 */
+ 	hdr = dpu_crtc_hdr_tone_map_needed(crtc, state);
++	hdr_key = hdr ? (hdr_curve | (hdr_pcc << 8)) : 0;
+ 	hdr_changed = hdr != dpu_crtc->hdr_programmed ||
+-		      (hdr && dpu_crtc->hdr_programmed_curve != hdr_curve);
++		      (hdr && dpu_crtc->hdr_programmed_curve != hdr_key);
++	hdr_use_gc = hdr && (!crtc_state->gamma_lut || hdr_curve == 4);
+ 	if (hdr_changed)
+-		dev_dbg(crtc->dev->dev, "HDR tone map: curve %u -> %u\n",
+-			dpu_crtc->hdr_programmed_curve, hdr_curve);
++		dev_dbg(crtc->dev->dev, "HDR tone map: curve %u -> %u (gc=%s pcc=%u)\n",
++			dpu_crtc->hdr_programmed_curve & 0xff,
++			hdr ? hdr_curve : 0,
++			hdr_use_gc ? "hdr" : "user",
++			hdr ? hdr_pcc : 0);
+ 
+ 	if (!crtc_state->color_mgmt_changed &&
+ 	    !drm_atomic_crtc_needs_modeset(crtc_state) && !hdr_changed)
+ 		return;
+ 
+-	if (hdr && !crtc_state->gamma_lut && dpu_crtc->hdr_gc_lut && hdr_changed)
++	if (hdr_use_gc && dpu_crtc->hdr_gc_lut && hdr_changed)
+ 		_dpu_crtc_fill_gc_lut_hdr(dpu_crtc->hdr_gc_lut);
+ 
+ 	for (i = 0; i < cstate->num_mixers; i++) {
+@@ -1258,7 +1386,7 @@
+ 			if (crtc_state->ctm) {
+ 				_dpu_crtc_get_pcc_coeff(crtc_state, &cfg);
+ 				dspp->ops.setup_pcc(dspp, &cfg);
+-			} else if (hdr) {
++			} else if (hdr && hdr_pcc) {
+ 				_dpu_crtc_get_pcc_coeff_hdr(&cfg);
+ 				dspp->ops.setup_pcc(dspp, &cfg);
+ 			} else {
+@@ -1274,15 +1402,15 @@
+ 			if (!crtc_state->gamma_lut && !hdr) {
+ 				dspp->ops.setup_gc(dspp, NULL);
+ 			} else {
+-				gc_lut = crtc_state->gamma_lut ? NULL : dpu_crtc->hdr_gc_lut;
++				gc_lut = hdr_use_gc ? dpu_crtc->hdr_gc_lut : NULL;
+ 				if (!gc_lut) {
+ 					gc_lut = kzalloc_obj(*gc_lut);
+ 					if (!gc_lut)
+ 						continue;
+-					if (crtc_state->gamma_lut)
+-						_dpu_crtc_get_gc_lut(crtc_state, gc_lut);
+-					else
++					if (hdr_use_gc)
+ 						_dpu_crtc_fill_gc_lut_hdr(gc_lut);
++					else
++						_dpu_crtc_get_gc_lut(crtc_state, gc_lut);
+ 				}
+ 				dspp->ops.setup_gc(dspp, gc_lut);
+ 				if (gc_lut != dpu_crtc->hdr_gc_lut)
+@@ -1296,7 +1424,7 @@
+ 	}
+ 
+ 	dpu_crtc->hdr_programmed = hdr;
+-	dpu_crtc->hdr_programmed_curve = hdr ? hdr_curve : 0;
++	dpu_crtc->hdr_programmed_curve = hdr_key;
+ }
+ 
+ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,

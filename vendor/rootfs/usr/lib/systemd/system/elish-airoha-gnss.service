@@ -1,0 +1,20 @@
+[Unit]
+Description=Elish Airoha AG3335 GNSS receiver
+After=local-fs.target systemd-udevd.service
+Before=geoclue.service
+ConditionPathExists=/dev/airoha_gps
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/elish-airoha-gnss --ensure-firmware
+ExecStart=/usr/bin/elish-airoha-gnss --daemon --idle-timeout 30 --socket /run/elish-airoha-gnss/nmea.sock
+ExecStopPost=-/usr/bin/elish-airoha-gnss --power-off
+Restart=on-failure
+RestartSec=10
+RuntimeDirectory=elish-airoha-gnss
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

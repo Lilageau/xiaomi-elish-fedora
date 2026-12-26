@@ -1,0 +1,648 @@
+#!/usr/bin/env python3
+"""On-demand auto-rotating PipeWire/libcamera -> v4l2loopback bridge for xiaomi-elish.
+
+Keeps /dev/video20 (front, ov8856) and /dev/video21 (rear, ov13b10) open in
+VIDEO_OUTPUT mode with a fixed YUYV 1280x720@30 format so exclusive_caps=1
+advertises VIDEO_CAPTURE to V4L2-only apps (Flatpak WeChat, WebRTC, OBS) while
+keeping PipeWire/libcamera and sensor regulators (vreg_l4p) completely powered
+off whenever no external process holds the device open.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import fcntl
+import json
+import logging
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from typing import Dict, Optional
+
+log = logging.getLogger("elish-camera-bridge")
+
+# Verified against Linux 64-bit <linux/videodev2.h>
+V4L2_BUF_TYPE_VIDEO_OUTPUT = 2
+V4L2_PIX_FMT_YUYV = 0x56595559  # b'YUYV'
+V4L2_FIELD_NONE = 1
+V4L2_COLORSPACE_SRGB = 8
+VIDIOC_S_FMT = 0xC0D05605
+VIDIOC_S_PARM = 0xC0CC5616
+
+# Linux inotify constants
+IN_OPEN = 0x00000020
+IN_CLOSE_WRITE = 0x00000008
+IN_CLOSE_NOWRITE = 0x00000010
+IN_CLOSE = IN_CLOSE_WRITE | IN_CLOSE_NOWRITE
+IN_NONBLOCK = 0x00000800
+IN_CLOEXEC = 0x00080000
+
+DEFAULT_WIDTH = 1280
+DEFAULT_HEIGHT = 720
+DEFAULT_FPS = 30
+START_DEBOUNCE_MS = 150
+STOP_GRACE_MS = 1500
+SAFETY_POLL_MS = 2000
+
+# Mutter logical monitor transform (0=normal, 1=90, 2=180, 3=270) -> GStreamer videoflip method.
+REAR_TRANSFORM_TO_FLIP: Dict[int, str] = {
+    0: "none",
+    1: "counterclockwise",
+    2: "rotate-180",
+    3: "clockwise",
+}
+
+# Front sensor (ov8856) is mounted with DT Rotation = 180 relative to landscape UI.
+FRONT_TRANSFORM_TO_FLIP: Dict[int, str] = {
+    0: "rotate-180",
+    1: "clockwise",
+    2: "none",
+    3: "counterclockwise",
+}
+
+ACCEL_TO_TRANSFORM: Dict[str, int] = {
+    "normal": 0,
+    "right-up": 1,
+    "bottom-up": 2,
+    "left-up": 3,
+}
+
+
+def slot_flip_method(slot_name: str, transform: int) -> str:
+    table = FRONT_TRANSFORM_TO_FLIP if slot_name == "front" else REAR_TRANSFORM_TO_FLIP
+    return table.get(transform & 3, table[0])
+
+
+def transform_to_flip_method(transform: int) -> str:
+    return slot_flip_method("rear", transform)
+
+
+def accel_to_transform(orientation: str) -> int:
+    return ACCEL_TO_TRANSFORM.get((orientation or "").strip().lower(), 0)
+
+
+def accel_to_flip_method(orientation: str) -> str:
+    return slot_flip_method("rear", accel_to_transform(orientation))
+
+
+def build_v4l2_format_buf(width: int = DEFAULT_WIDTH, height: int = DEFAULT_HEIGHT) -> bytearray:
+    buf = bytearray(208)
+    bytesperline = width * 2
+    sizeimage = bytesperline * height
+    struct.pack_into("<I", buf, 0, V4L2_BUF_TYPE_VIDEO_OUTPUT)
+    struct.pack_into(
+        "<IIIIIIIII",
+        buf,
+        8,
+        width,
+        height,
+        V4L2_PIX_FMT_YUYV,
+        V4L2_FIELD_NONE,
+        bytesperline,
+        sizeimage,
+        V4L2_COLORSPACE_SRGB,
+        0,  # priv
+        0,  # flags
+    )
+    return buf
+
+
+def build_v4l2_parm_buf(fps: int = DEFAULT_FPS) -> bytearray:
+    buf = bytearray(204)
+    struct.pack_into("<I", buf, 0, V4L2_BUF_TYPE_VIDEO_OUTPUT)
+    struct.pack_into("<IIII", buf, 4, 0, 0, 1, fps)
+    return buf
+
+
+def configure_v4l2_output(fd: int, width: int = DEFAULT_WIDTH, height: int = DEFAULT_HEIGHT, fps: int = DEFAULT_FPS) -> None:
+    fmt_buf = build_v4l2_format_buf(width, height)
+    fcntl.ioctl(fd, VIDIOC_S_FMT, fmt_buf, True)
+    parm_buf = build_v4l2_parm_buf(fps)
+    try:
+        fcntl.ioctl(fd, VIDIOC_S_PARM, parm_buf, True)
+    except OSError as exc:
+        log.warning("VIDIOC_S_PARM failed (continuing): %s", exc)
+    # With exclusive_caps=1, v4l2loopback only transitions from OUTPUT to CAPTURE
+    # after the first frame is written. Send one neutral black YUYV frame so
+    # WeChat/WebRTC/v4l2src see V4L2_CAP_VIDEO_CAPTURE while sensors stay idle.
+    black_frame = b"\x00\x80" * (width * height)
+    os.write(fd, black_frame)
+
+
+def count_external_openers(dev_path: str, self_pid: Optional[int] = None, proc_root: str = "/proc") -> int:
+    if self_pid is None:
+        self_pid = os.getpid()
+    count = 0
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == self_pid:
+            continue
+        fd_dir = os.path.join(proc_root, entry, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd_name in fds:
+            try:
+                target = os.readlink(os.path.join(fd_dir, fd_name))
+            except OSError:
+                continue
+            if target == dev_path:
+                count += 1
+    return count
+
+
+def match_pipewire_camera_node(pw_dump_json: str, sensor_substr: str, location: str = "") -> Optional[str]:
+    try:
+        objs = json.loads(pw_dump_json)
+    except (ValueError, TypeError):
+        return None
+    needle = sensor_substr.lower()
+    loc = location.lower()
+    for obj in objs:
+        if obj.get("type") != "PipeWire:Interface:Node":
+            continue
+        props = (obj.get("info") or {}).get("props") or {}
+        if props.get("media.class") != "Video/Source":
+            continue
+        node_name = str(props.get("node.name") or "")
+        if "libcamera" not in node_name.lower():
+            continue
+        hay = " ".join(
+            str(props.get(k) or "")
+            for k in ("node.name", "node.nick", "node.description", "api.libcamera.path")
+        ).lower()
+        node_loc = str(props.get("api.libcamera.location") or "").lower()
+        if needle in hay or (loc and node_loc == loc):
+            return node_name
+    return None
+
+
+def find_pipewire_camera_node(sensor_substr: str, location: str = "") -> Optional[str]:
+    try:
+        out = subprocess.check_output(["pw-dump"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("pw-dump failed: %s", exc)
+        return None
+    return match_pipewire_camera_node(out, sensor_substr, location)
+
+
+def build_gst_pipeline_desc(node_name: str, flip_method: str, width: int = DEFAULT_WIDTH, height: int = DEFAULT_HEIGHT) -> str:
+    return (
+        f'pipewiresrc target-object="{node_name}" do-timestamp=true ! '
+        f"video/x-raw,width={width},height={height} ! "
+        f"videoflip name=flip method={flip_method} ! "
+        f"videoscale add-borders=true ! "
+        f"video/x-raw,width={width},height={height} ! "
+        f"videoconvert ! "
+        f"video/x-raw,format=YUY2 ! "
+        f"appsink name=sink max-buffers=2 drop=true sync=false emit-signals=true"
+    )
+
+
+@dataclass
+class CameraSlot:
+    name: str
+    dev_path: str
+    sensor_substr: str
+    width: int = DEFAULT_WIDTH
+    height: int = DEFAULT_HEIGHT
+    fps: int = DEFAULT_FPS
+    fd: Optional[int] = None
+    wd: int = -1
+    pipeline: object = None
+    flip_elem: object = None
+    start_timer_id: int = 0
+    stop_timer_id: int = 0
+    frames: int = 0
+    active_since: float = 0.0
+    extra: dict = field(default_factory=dict)
+
+
+class CameraBridge:
+    def __init__(self, width: int = DEFAULT_WIDTH, height: int = DEFAULT_HEIGHT, fps: int = DEFAULT_FPS) -> None:
+        import gi
+
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gio, GLib, Gst
+
+        Gst.init(None)
+        self.Gio = Gio
+        self.GLib = GLib
+        self.Gst = Gst
+
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.loop = GLib.MainLoop()
+        self.stopping = False
+        self.current_transform = 0
+        self.dbus_sub_id = 0
+        self.session_bus = None
+
+        self.slots = [
+            CameraSlot("front", "/dev/video20", "ov8856", width, height, fps),
+            CameraSlot("rear", "/dev/video21", "ov13b10", width, height, fps),
+        ]
+        self.wd_to_slot: Dict[int, CameraSlot] = {}
+
+        self.libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+        self.inotify_fd = -1
+
+    def _query_display_transform(self) -> int:
+        # Prefer GNOME Mutter DisplayConfig logical monitor transform.
+        if self.session_bus is not None:
+            try:
+                res = self.session_bus.call_sync(
+                    "org.gnome.Mutter.DisplayConfig",
+                    "/org/gnome/Mutter/DisplayConfig",
+                    "org.gnome.Mutter.DisplayConfig",
+                    "GetCurrentState",
+                    None,
+                    None,
+                    self.Gio.DBusCallFlags.NONE,
+                    1000,
+                    None,
+                )
+                # (serial, monitors, logical_monitors, properties)
+                unpacked = res.unpack()
+                logical_monitors = unpacked[2] if len(unpacked) >= 3 else []
+                for lm in logical_monitors:
+                    # (x, y, scale, transform, primary, monitors, props)
+                    transform = int(lm[3])
+                    if lm[4]:
+                        return transform & 3
+                if logical_monitors:
+                    return int(logical_monitors[0][3]) & 3
+            except Exception as exc:
+                log.debug("Mutter DisplayConfig query failed: %s", exc)
+
+        # Fallback: iio-sensor-proxy accelerometer orientation.
+        try:
+            sys_bus = self.Gio.bus_get_sync(self.Gio.BusType.SYSTEM, None)
+            prop = sys_bus.call_sync(
+                "net.hadess.SensorProxy",
+                "/net/hadess/SensorProxy",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                self.GLib.Variant("(ss)", ("net.hadess.SensorProxy", "AccelerometerOrientation")),
+                None,
+                self.Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            return accel_to_transform(str(prop.unpack()[0]))
+        except Exception as exc:
+            log.debug("SensorProxy query failed: %s", exc)
+        return 0
+
+    def _on_monitors_changed(self, *_args) -> None:
+        new_transform = self._query_display_transform()
+        if new_transform != self.current_transform:
+            log.info(
+                "Display rotation changed: transform %d -> %d (front=%s, rear=%s)",
+                self.current_transform,
+                new_transform,
+                slot_flip_method("front", new_transform),
+                slot_flip_method("rear", new_transform),
+            )
+            self.current_transform = new_transform
+            for slot in self.slots:
+                if slot.flip_elem is not None:
+                    slot.flip_elem.set_property("method", slot_flip_method(slot.name, new_transform))
+
+    def _wait_and_open_devices(self, timeout_s: float = 15.0) -> int:
+        deadline = time.monotonic() + timeout_s
+        opened = 0
+        pending = list(self.slots)
+        while pending and time.monotonic() < deadline and not self.stopping:
+            next_pending = []
+            for slot in pending:
+                if not os.path.exists(slot.dev_path):
+                    next_pending.append(slot)
+                    continue
+                try:
+                    fd = os.open(slot.dev_path, os.O_RDWR)
+                    configure_v4l2_output(fd, slot.width, slot.height, slot.fps)
+                    slot.fd = fd
+                    opened += 1
+                    log.info(
+                        "Opened %s (%s) as %dx%d YUYV@%d writer (fd=%d)",
+                        slot.dev_path,
+                        slot.name,
+                        slot.width,
+                        slot.height,
+                        slot.fps,
+                        fd,
+                    )
+                except OSError as exc:
+                    log.warning("Failed to open/configure %s: %s", slot.dev_path, exc)
+                    next_pending.append(slot)
+            pending = next_pending
+            if pending:
+                time.sleep(0.5)
+        return opened
+
+    def _setup_inotify(self) -> None:
+        fd = self.libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        self.inotify_fd = fd
+        for slot in self.slots:
+            if slot.fd is None:
+                continue
+            wd = self.libc.inotify_add_watch(fd, slot.dev_path.encode(), IN_OPEN | IN_CLOSE)
+            if wd < 0:
+                err = ctypes.get_errno()
+                raise OSError(err, f"inotify_add_watch({slot.dev_path}): {os.strerror(err)}")
+            slot.wd = wd
+            self.wd_to_slot[wd] = slot
+        self.GLib.io_add_watch(fd, self.GLib.IO_IN, self._on_inotify)
+
+    def _on_inotify(self, fd: int, _condition) -> bool:
+        try:
+            data = os.read(fd, 4096)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+
+        off = 0
+        touched = set()
+        hdr_size = struct.calcsize("iIII")
+        while off + hdr_size <= len(data):
+            wd, _mask, _cookie, name_len = struct.unpack_from("iIII", data, off)
+            off += hdr_size + name_len
+            slot = self.wd_to_slot.get(wd)
+            if slot is not None:
+                touched.add(slot.name)
+
+        for slot in self.slots:
+            if slot.name in touched:
+                self._evaluate_slot(slot)
+        return True
+
+    def _evaluate_slot(self, slot: CameraSlot) -> None:
+        if self.stopping or slot.fd is None:
+            return
+        readers = count_external_openers(slot.dev_path)
+        if readers > 0:
+            if slot.stop_timer_id:
+                self.GLib.source_remove(slot.stop_timer_id)
+                slot.stop_timer_id = 0
+            if slot.pipeline is None and not slot.start_timer_id:
+                slot.start_timer_id = self.GLib.timeout_add(
+                    START_DEBOUNCE_MS, self._start_timer_cb, slot
+                )
+        else:
+            if slot.start_timer_id:
+                self.GLib.source_remove(slot.start_timer_id)
+                slot.start_timer_id = 0
+            if slot.pipeline is not None and not slot.stop_timer_id:
+                slot.stop_timer_id = self.GLib.timeout_add(
+                    STOP_GRACE_MS, self._stop_timer_cb, slot
+                )
+
+    def _start_timer_cb(self, slot: CameraSlot) -> bool:
+        slot.start_timer_id = 0
+        if self.stopping or slot.pipeline is not None:
+            return False
+        if count_external_openers(slot.dev_path) > 0:
+            self._start_stream(slot)
+        return False
+
+    def _stop_timer_cb(self, slot: CameraSlot) -> bool:
+        slot.stop_timer_id = 0
+        if count_external_openers(slot.dev_path) == 0:
+            self._stop_stream(slot)
+        return False
+
+    def _safety_poll_cb(self) -> bool:
+        if self.stopping:
+            return False
+        for slot in self.slots:
+            if slot.pipeline is not None:
+                self._evaluate_slot(slot)
+        return True
+
+    def _on_new_sample(self, sink, slot: CameraSlot):
+        sample = sink.emit("pull-sample")
+        if sample is None or slot.fd is None:
+            return self.Gst.FlowReturn.OK
+        buf = sample.get_buffer()
+        ok, mapinfo = buf.map(self.Gst.MapFlags.READ)
+        if not ok:
+            return self.Gst.FlowReturn.OK
+        try:
+            os.write(slot.fd, mapinfo.data)
+            slot.frames += 1
+        except OSError as exc:
+            log.warning("write(%s) failed: %s", slot.dev_path, exc)
+        finally:
+            buf.unmap(mapinfo)
+        return self.Gst.FlowReturn.OK
+
+    def _on_bus_message(self, _bus, msg, slot: CameraSlot) -> None:
+        mtype = msg.type
+        if mtype == self.Gst.MessageType.ERROR:
+            err, debug = msg.parse_error()
+            log.error("GStreamer error on %s: %s (%s)", slot.name, err, debug)
+            self._stop_stream(slot)
+        elif mtype == self.Gst.MessageType.EOS:
+            log.warning("GStreamer EOS on %s", slot.name)
+            self._stop_stream(slot)
+
+    def _start_stream(self, slot: CameraSlot) -> None:
+        loc = "front" if slot.name == "front" else "back"
+        node_name = find_pipewire_camera_node(slot.sensor_substr, loc)
+        if not node_name:
+            log.error("No PipeWire libcamera node found for %s (%s)", slot.name, slot.sensor_substr)
+            return
+        self.current_transform = self._query_display_transform()
+        flip = slot_flip_method(slot.name, self.current_transform)
+        desc = build_gst_pipeline_desc(node_name, flip, slot.width, slot.height)
+        log.info("Starting %s bridge: %s -> %s (flip=%s)", slot.name, node_name, slot.dev_path, flip)
+        try:
+            pipeline = self.Gst.parse_launch(desc)
+        except Exception as exc:
+            log.error("Failed to build pipeline for %s: %s", slot.name, exc)
+            return
+
+        flip_elem = pipeline.get_by_name("flip")
+        sink = pipeline.get_by_name("sink")
+        sink.connect("new-sample", self._on_new_sample, slot)
+        bus = pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message", self._on_bus_message, slot)
+
+        slot.pipeline = pipeline
+        slot.flip_elem = flip_elem
+        slot.frames = 0
+        slot.active_since = time.monotonic()
+        ret = pipeline.set_state(self.Gst.State.PLAYING)
+        if ret == self.Gst.StateChangeReturn.FAILURE:
+            log.error("Pipeline failed to enter PLAYING for %s", slot.name)
+            self._stop_stream(slot)
+
+    def _stop_stream(self, slot: CameraSlot) -> None:
+        if slot.pipeline is None:
+            return
+        elapsed = time.monotonic() - slot.active_since
+        log.info("Stopping %s bridge after %.1fs (%d frames)", slot.name, elapsed, slot.frames)
+        pipeline = slot.pipeline
+        slot.pipeline = None
+        slot.flip_elem = None
+        try:
+            bus = pipeline.get_bus()
+            if bus is not None:
+                bus.remove_signal_watch()
+            pipeline.set_state(self.Gst.State.NULL)
+        except Exception as exc:
+            log.warning("Error stopping pipeline for %s: %s", slot.name, exc)
+
+    def shutdown(self) -> None:
+        if self.stopping:
+            return
+        self.stopping = True
+        for slot in self.slots:
+            if slot.start_timer_id:
+                self.GLib.source_remove(slot.start_timer_id)
+                slot.start_timer_id = 0
+            if slot.stop_timer_id:
+                self.GLib.source_remove(slot.stop_timer_id)
+                slot.stop_timer_id = 0
+            self._stop_stream(slot)
+            if slot.fd is not None:
+                try:
+                    os.close(slot.fd)
+                except OSError:
+                    pass
+                slot.fd = None
+        if self.inotify_fd >= 0:
+            try:
+                os.close(self.inotify_fd)
+            except OSError:
+                pass
+            self.inotify_fd = -1
+        if self.session_bus is not None and self.dbus_sub_id:
+            try:
+                self.session_bus.signal_unsubscribe(self.dbus_sub_id)
+            except Exception:
+                pass
+        if self.loop.is_running():
+            self.loop.quit()
+
+    def run(self) -> int:
+        opened = self._wait_and_open_devices(timeout_s=15.0)
+        if opened == 0:
+            log.error("No v4l2loopback devices (/dev/video20, /dev/video21) available")
+            return 1
+
+        try:
+            self.session_bus = self.Gio.bus_get_sync(self.Gio.BusType.SESSION, None)
+            self.dbus_sub_id = self.session_bus.signal_subscribe(
+                "org.gnome.Mutter.DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                "MonitorsChanged",
+                "/org/gnome/Mutter/DisplayConfig",
+                None,
+                self.Gio.DBusSignalFlags.NONE,
+                self._on_monitors_changed,
+            )
+            self.current_transform = self._query_display_transform()
+        except Exception as exc:
+            log.warning("Session D-Bus DisplayConfig unavailable: %s", exc)
+
+        self._setup_inotify()
+        self.GLib.timeout_add(SAFETY_POLL_MS, self._safety_poll_cb)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                from gi.repository import GLibUnix
+                GLibUnix.signal_add(self.GLib.PRIORITY_DEFAULT, sig, lambda *_: (self.shutdown(), False)[1])
+            except Exception:
+                self.GLib.unix_signal_add(self.GLib.PRIORITY_DEFAULT, sig, lambda *_: (self.shutdown(), False)[1])
+
+        log.info(
+            "Bridge ready (%d device(s), transform=%d front=%s rear=%s, idle power=off)",
+            opened,
+            self.current_transform,
+            slot_flip_method("front", self.current_transform),
+            slot_flip_method("rear", self.current_transform),
+        )
+        self.loop.run()
+        self.shutdown()
+        return 0
+
+
+def run_self_test() -> int:
+    assert slot_flip_method("rear", 0) == "none"
+    assert slot_flip_method("rear", 1) == "counterclockwise"
+    assert slot_flip_method("rear", 2) == "rotate-180"
+    assert slot_flip_method("rear", 3) == "clockwise"
+    assert slot_flip_method("front", 0) == "rotate-180"
+    assert slot_flip_method("front", 1) == "clockwise"
+    assert slot_flip_method("front", 2) == "none"
+    assert slot_flip_method("front", 3) == "counterclockwise"
+    assert transform_to_flip_method(0) == "none"
+    assert transform_to_flip_method(1) == "counterclockwise"
+    assert transform_to_flip_method(2) == "rotate-180"
+    assert transform_to_flip_method(3) == "clockwise"
+    assert accel_to_transform("normal") == 0
+    assert accel_to_transform("right-up") == 1
+    assert accel_to_transform("bottom-up") == 2
+    assert accel_to_transform("left-up") == 3
+    assert accel_to_flip_method("normal") == "none"
+    assert accel_to_flip_method("left-up") == "clockwise"
+    assert accel_to_flip_method("right-up") == "counterclockwise"
+    assert accel_to_flip_method("bottom-up") == "rotate-180"
+    fmt = build_v4l2_format_buf(1280, 720)
+    assert len(fmt) == 208
+    w, h, pix = struct.unpack_from("<III", fmt, 8)
+    assert (w, h, pix) == (1280, 720, V4L2_PIX_FMT_YUYV)
+    parm = build_v4l2_parm_buf(30)
+    assert len(parm) == 204
+    num, den = struct.unpack_from("<II", parm, 12)
+    assert (num, den) == (1, 30)
+    sample_dump = json.dumps([
+        {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Video/Source", "node.name": "libcamera_input._base_soc_0_cci_ac4f000_i2c-bus_0_camera_10", "node.nick": "ov13b10", "api.libcamera.location": "back"}}},
+        {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Video/Source", "node.name": "libcamera_input._base_soc_0_cci_ac50000_i2c-bus_1_camera_10", "node.nick": "ov8856", "api.libcamera.location": "front"}}},
+    ])
+    assert match_pipewire_camera_node(sample_dump, "ov13b10", "back") == "libcamera_input._base_soc_0_cci_ac4f000_i2c-bus_0_camera_10"
+    assert match_pipewire_camera_node(sample_dump, "ov8856", "front") == "libcamera_input._base_soc_0_cci_ac50000_i2c-bus_1_camera_10"
+    desc = build_gst_pipeline_desc("node_x", "clockwise", 1280, 720)
+    assert 'target-object="node_x"' in desc and "add-borders=true" in desc and "format=YUY2" in desc
+    print("elish-camera-bridge self-test passed")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="On-demand PipeWire -> v4l2loopback camera bridge")
+    parser.add_argument("--self-test", action="store_true", help="run offline unit checks and exit")
+    parser.add_argument("--debug", action="store_true", help="enable debug logging")
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.debug else logging.INFO,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+    if args.self_test:
+        return run_self_test()
+    return CameraBridge().run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

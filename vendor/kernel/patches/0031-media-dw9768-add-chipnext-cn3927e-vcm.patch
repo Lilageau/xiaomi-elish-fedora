@@ -1,0 +1,244 @@
+Subject: [PATCH] media: i2c: dw9768: add Chipnext CN3927E VCM support
+
+The Xiaomi Mi Pad 5 Pro (xiaomi-elish) rear OV13B10 module uses a
+Chipnext CN3927E 10-bit voice-coil motor (elish_cn3927_ov13b10) at
+I2C address 0x0c powered by PM8008 L4P (2.8V) and L1C (1.8V).  Its
+DAC register layout matches dw9768 (0x03 MSB, 0x04 LSB, 0x02 PD),
+with the stock HyperOS 1 initialization sequence (0xed=0xab unlock,
+0x02 reset/wake, 0x06=0x64, 0x07=0x82, 0x08=0x59) and park position
+253 (0xfd).  Also guard dw9768_set_ctrl() with
+pm_runtime_get_if_in_use() so control updates cannot perform I2C
+writes while the actuator is runtime-suspended.
+
+---
+--- a/drivers/media/i2c/dw9768.c
++++ b/drivers/media/i2c/dw9768.c
+@@ -5,6 +5,7 @@
+ #include <linux/i2c.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
++#include <linux/property.h>
+ #include <linux/regulator/consumer.h>
+ #include <media/v4l2-async.h>
+ #include <media/v4l2-ctrls.h>
+@@ -74,6 +75,15 @@
+  */
+ #define DW9768_AAC_TIME_REG			0x07
+ 
++/* Chipnext CN3927E SAC mode registers (HyperOS 1 stock init sequence) */
++#define CN3927E_SAC_TIMING_REG			0x08
++#define CN3927E_UNLOCK_REG			0xed
++#define CN3927E_UNLOCK_VAL			0xab
++#define CN3927E_SAC_MODE_VAL			0x64
++#define CN3927E_SAC_TVIB_VAL			0x82
++#define CN3927E_SAC_TIMING_VAL			0x59
++#define CN3927E_DEFAULT_POS			253
++
+ /*
+  * DW9768 requires waiting time (delay time) of t_OPR after power-up,
+  * or in the case of PD reset taking place.
+@@ -97,8 +107,14 @@
+ 	"vdd",	/* Digital core power */
+ };
+ 
++struct dw9768_chip_data {
++	bool is_cn3927e;
++	u16 default_pos;
++};
++
+ /* dw9768 device structure */
+ struct dw9768 {
++	const struct dw9768_chip_data *chip_data;
+ 	struct regulator_bulk_data supplies[ARRAY_SIZE(dw9768_supply_names)];
+ 	struct v4l2_ctrl_handler ctrls;
+ 	struct v4l2_ctrl *focus;
+@@ -212,8 +228,9 @@
+ {
+ 	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
+ 
+-	/* Write VCM position to registers */
+-	return i2c_smbus_write_word_swapped(client, DW9768_MSB_ADDR, val);
++	/* Write 10-bit VCM position to MSB (0x03) / LSB (0x04) registers */
++	return i2c_smbus_write_word_swapped(client, DW9768_MSB_ADDR,
++					    val & DW9768_MAX_FOCUS_POS);
+ }
+ 
+ static int dw9768_init(struct dw9768 *dw9768)
+@@ -221,46 +238,84 @@
+ 	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
+ 	int ret, val;
+ 
+-	/* Reset DW9768_RING_PD_CONTROL_REG to default status 0x00 */
+-	ret = i2c_smbus_write_byte_data(client, DW9768_RING_PD_CONTROL_REG,
+-					DW9768_PD_MODE_OFF);
+-	if (ret < 0)
+-		return ret;
++	if (dw9768->chip_data && dw9768->chip_data->is_cn3927e) {
++		ret = i2c_smbus_write_byte_data(client, CN3927E_UNLOCK_REG,
++						CN3927E_UNLOCK_VAL);
++		if (ret < 0)
++			return ret;
+ 
+-	/*
+-	 * DW9769 requires waiting delay time of t_OPR
+-	 * after PD reset takes place.
+-	 */
+-	usleep_range(DW9768_T_OPR_US, DW9768_T_OPR_US + 100);
++		ret = i2c_smbus_write_byte_data(client,
++						DW9768_RING_PD_CONTROL_REG,
++						DW9768_PD_MODE_EN);
++		if (ret < 0)
++			return ret;
+ 
+-	/* Set DW9768_RING_PD_CONTROL_REG to DW9768_AAC_MODE_EN(0x01) */
+-	ret = i2c_smbus_write_byte_data(client, DW9768_RING_PD_CONTROL_REG,
+-					DW9768_AAC_MODE_EN);
+-	if (ret < 0)
+-		return ret;
++		usleep_range(DW9768_T_OPR_US, DW9768_T_OPR_US + 100);
+ 
+-	/* Set AAC mode */
+-	ret = dw9768_mod_reg(dw9768, DW9768_AAC_PRESC_REG,
+-			     DW9768_AAC_MODE_SEL_MASK,
+-			     dw9768->aac_mode << 5);
+-	if (ret < 0)
+-		return ret;
++		ret = i2c_smbus_write_byte_data(client,
++						DW9768_RING_PD_CONTROL_REG,
++						DW9768_PD_MODE_OFF);
++		if (ret < 0)
++			return ret;
+ 
+-	/* Set clock presc */
+-	if (dw9768->clock_presc != DW9768_CLOCK_PRE_SCALE_DEFAULT) {
+-		ret = dw9768_mod_reg(dw9768, DW9768_AAC_PRESC_REG,
+-				     DW9768_CLOCK_PRE_SCALE_SEL_MASK,
+-				     dw9768->clock_presc);
++		usleep_range(DW9768_T_OPR_US, DW9768_T_OPR_US + 100);
++
++		ret = i2c_smbus_write_byte_data(client, DW9768_AAC_PRESC_REG,
++						CN3927E_SAC_MODE_VAL);
+ 		if (ret < 0)
+ 			return ret;
+-	}
+ 
+-	/* Set AAC Timing */
+-	if (dw9768->aac_timing != DW9768_AAC_TIME_DEFAULT) {
+ 		ret = i2c_smbus_write_byte_data(client, DW9768_AAC_TIME_REG,
+-						dw9768->aac_timing);
++						CN3927E_SAC_TVIB_VAL);
+ 		if (ret < 0)
+ 			return ret;
++
++		ret = i2c_smbus_write_byte_data(client, CN3927E_SAC_TIMING_REG,
++						CN3927E_SAC_TIMING_VAL);
++		if (ret < 0)
++			return ret;
++	} else {
++		/* Reset DW9768_RING_PD_CONTROL_REG to default status 0x00 */
++		ret = i2c_smbus_write_byte_data(client, DW9768_RING_PD_CONTROL_REG,
++						DW9768_PD_MODE_OFF);
++		if (ret < 0)
++			return ret;
++
++		/*
++		 * DW9769 requires waiting delay time of t_OPR
++		 * after PD reset takes place.
++		 */
++		usleep_range(DW9768_T_OPR_US, DW9768_T_OPR_US + 100);
++
++		/* Set DW9768_RING_PD_CONTROL_REG to DW9768_AAC_MODE_EN(0x01) */
++		ret = i2c_smbus_write_byte_data(client, DW9768_RING_PD_CONTROL_REG,
++						DW9768_AAC_MODE_EN);
++		if (ret < 0)
++			return ret;
++
++		/* Set AAC mode */
++		ret = dw9768_mod_reg(dw9768, DW9768_AAC_PRESC_REG,
++				     DW9768_AAC_MODE_SEL_MASK,
++				     dw9768->aac_mode << 5);
++		if (ret < 0)
++			return ret;
++
++		/* Set clock presc */
++		if (dw9768->clock_presc != DW9768_CLOCK_PRE_SCALE_DEFAULT) {
++			ret = dw9768_mod_reg(dw9768, DW9768_AAC_PRESC_REG,
++					     DW9768_CLOCK_PRE_SCALE_SEL_MASK,
++					     dw9768->clock_presc);
++			if (ret < 0)
++				return ret;
++		}
++
++		/* Set AAC Timing */
++		if (dw9768->aac_timing != DW9768_AAC_TIME_DEFAULT) {
++			ret = i2c_smbus_write_byte_data(client, DW9768_AAC_TIME_REG,
++							dw9768->aac_timing);
++			if (ret < 0)
++				return ret;
++		}
+ 	}
+ 
+ 	for (val = dw9768->focus->val % DW9768_MOVE_STEPS;
+@@ -356,11 +411,19 @@
+ {
+ 	struct dw9768 *dw9768 = container_of(ctrl->handler,
+ 					     struct dw9768, ctrls);
++	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
++	int ret;
+ 
+-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
+-		return dw9768_set_dac(dw9768, ctrl->val);
++	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
++		return 0;
+ 
+-	return 0;
++	if (!pm_runtime_get_if_in_use(&client->dev))
++		return 0;
++
++	ret = dw9768_set_dac(dw9768, ctrl->val);
++	pm_runtime_put(&client->dev);
++
++	return ret;
+ }
+ 
+ static const struct v4l2_ctrl_ops dw9768_ctrl_ops = {
+@@ -390,12 +453,13 @@
+ {
+ 	struct v4l2_ctrl_handler *hdl = &dw9768->ctrls;
+ 	const struct v4l2_ctrl_ops *ops = &dw9768_ctrl_ops;
++	u16 def_pos = dw9768->chip_data ? dw9768->chip_data->default_pos : 0;
+ 
+ 	v4l2_ctrl_handler_init(hdl, 1);
+ 
+ 	dw9768->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE, 0,
+ 					  DW9768_MAX_FOCUS_POS,
+-					  DW9768_FOCUS_STEPS, 0);
++					  DW9768_FOCUS_STEPS, def_pos);
+ 
+ 	if (hdl->error)
+ 		return hdl->error;
+@@ -417,6 +481,8 @@
+ 	if (!dw9768)
+ 		return -ENOMEM;
+ 
++	dw9768->chip_data = device_get_match_data(dev);
++
+ 	/* Initialize subdev */
+ 	v4l2_i2c_subdev_init(&dw9768->sd, client, &dw9768_ops);
+ 
+@@ -527,9 +593,15 @@
+ 	}
+ }
+ 
++static const struct dw9768_chip_data cn3927e_data = {
++	.is_cn3927e = true,
++	.default_pos = CN3927E_DEFAULT_POS,
++};
++
+ static const struct of_device_id dw9768_of_table[] = {
+ 	{ .compatible = "dongwoon,dw9768" },
+ 	{ .compatible = "giantec,gt9769" },
++	{ .compatible = "chipnext,cn3927e", .data = &cn3927e_data },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, dw9768_of_table);

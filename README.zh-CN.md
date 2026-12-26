@@ -27,10 +27,10 @@ fedora-elish/
 │   ├── update-package-README.md.in # 增量包内 README 模板
 │   └── flash.bat           #   Windows 一键刷机（擦 dtbo_b + 刷 boot_b/esp/linux）
 ├── vendor/                 # vendor 的静态资产（本项目已自包含，不依赖原项目）
-│   ├── kernel/             #   pmOS 内核 base config + 12 个设备补丁 + config fragment
+│   ├── kernel/             #   pmOS 内核 base config + 34 个设备补丁 + config fragment
 │   │   ├── config-postmarketos-qcom-sm8250.aarch64
-│   │   ├── fragments/      #   Fedora 版内核 config fragment（ext4/btrfs 保留/landlock/蓝牙/THP/温控/相机/Debug）
-│   │   └── patches/        #   0001–0012 设备补丁 + series
+│   │   ├── fragments/      #   Fedora 版内核 config fragment（ext4/btrfs 保留/landlock/蓝牙/THP/温控/相机/Debug/充电/指纹/ThinLTO/GPS/no-BTF）
+│   │   └── patches/        #   0001–0034 设备补丁 + series
 │   ├── rootfs/             #   elish-* 设备服务/脚本/UCM/dconf（含防砖服务 elish-mark-boot.service）
 │   ├── packages/patches/   #   libssc / iio-sensor-proxy / libgtop 本地包补丁
 │   ├── rpm/                #   elish-libcamera-tuning（libcamera SoftISP 调优，%config(noreplace)）
@@ -170,10 +170,10 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash scripts/build-rootfs.sh
 
 ---
 
-## 五、已知状态（2026-12-18）
+## 五、已知状态（2026-12-26）
 
 - ✅ 启动链（U-Boot / ESP / rootfs）三件产物可构建、已校验
-- ✅ 内核（12 补丁 + ext4 内置 + 蓝牙补全 + THP；btrfs 保留内置、f2fs 已移除）编译完成——其中 0010–0012（相机闪光灯/`get_selection`/fastrpc CMA）已随 2026-12-18 重建验证，待发版生效
+- ✅ 内核（34 补丁 + ext4 内置 + 蓝牙补全 + THP + 充电/指纹/GPS/ThinLTO；btrfs 保留内置、f2fs 已移除）本地重建验证通过（2026-12-26 全面同步）——34/34 补丁、12 fragment、4 DTB、7 项 SHA256 全过；BTF 因构建环境内存受限暂关（fragment 97，大内存机器可恢复）
 - ✅ 根文件系统 btrfs → ext4 迁移完成（卷标 `linux`、保留块 1%、e2fsck 干净）
 - ✅ rootfs 定制：移除 LibreOffice、qbootctl 编译成功（aarch64 ELF）、ext4 根分区、
   固件树注入、elish-* 服务注入、传感器本地包（libssc/iio-sensor-proxy/hexagonrpcd）
@@ -194,7 +194,7 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash scripts/build-rootfs.sh
 - ✅ 四项跟进已并入（随 v20261216 发布，同步自 Arch 上游 2026-12-15）：HDR tone-map 修复（0006 补丁 B-197/B-200/B-201，PCC/GC 真正写入硬件，`msm.hdr_curve` 运行时开关）、相机方向修复（新增 0008/0009：后摄 rotation=0 / 前摄 180，隐藏 HFLIP/VFLIP）、GPU 温控启用（`CONFIG_DEVFREQ_THERMAL=y`，85°C passive trip 可降频）、mesa-turnip 可选组件（`--with-turnip`，默认镜像不含）
 - ✅ 真机验证通过（2026-12-15~16）：GNOME 桌面、触摸 / Wi-Fi / 蓝牙 / 相机 / 充电 / 睡眠唤醒 / 音频 / 光线传感器 / HDR 均正常——自动旋转（加速度计）待确认
 - ✅ dnf 默认源已固定为 USTC 国内镜像（随 v20261216 生效；Fedora 45 用 dnf5，repo 文件在 `/usr/share/dnf5/repos.d/`，metalink 自动选中的 qlu 等节点会限流 429、导致软件商店一直转圈）——已随 rootfs 重建生效
-- ✅ P0–P3 上游修复移植已落树并重建验证（2026-12-18，未刷真机）：0012 fastrpc CMA（B-205/B-208，P0）、0010/0011 相机（B-202/B-203，P1）、Debug Mode 三件套 + 6→4 引导项调试入口（P2）、`elish-libcamera-tuning` SoftISP 调优 rpm（P3）——详见 `docs/改造补丁清单.md`
+- ✅ P0–P3 上游修复移植已落树并重建验证（2026-12-18，未刷真机）：0012 fastrpc CMA（B-205/B-208，P0）、0010/0011 相机（B-202/B-203，P1）、Debug Mode 三件套 + 双面板×normal/debug 引导项（P2）、`elish-libcamera-tuning` SoftISP 调优 rpm（P3）——详见 `docs/改造补丁清单.md`
 
 ---
 

@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""
+elish-speaker-dsp-ctl: Live control CLI for elish-speaker-dsp.so.
+
+Persists settings to ~/.config/elish-speaker-dsp/config.json and writes them
+lock-free (seqlock) to $XDG_RUNTIME_DIR/elish-speaker-dsp.shm so the running
+PipeWire LADSPA plugin picks up changes on the next audio block with zero
+glitches and no PipeWire restart.
+
+SPDX-License-Identifier: MIT
+"""
+
+import argparse
+import json
+import mmap
+import os
+import struct
+import sys
+
+SHM_MAGIC = 0x45445350  # "EDSP"
+SHM_VERSION = 1
+GEQ_BANDS = 10
+GEQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+# Must match ElishDspControl in elish-speaker-dsp-ctl.h:
+# uint32 magic, version, seq, bypass_dsp; float intensity, virtual_bass, geq_db[10], reserved[8]
+SHM_FMT = "<IIIIff10f8f"
+SHM_SIZE = struct.calcsize(SHM_FMT)
+
+
+def default_config():
+    return {
+        "bypass_dsp": False,
+        "intensity": 100.0,
+        "virtual_bass": 100.0,
+        "geq_db": [0.0] * GEQ_BANDS,
+    }
+
+
+def config_path():
+    override = os.environ.get("ELISH_SPEAKER_DSP_CONFIG")
+    if override:
+        return override
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(xdg_cfg, "elish-speaker-dsp", "config.json")
+
+
+def shm_path():
+    override = os.environ.get("ELISH_SPEAKER_DSP_SHM")
+    if override:
+        return override
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_rt:
+        return os.path.join(xdg_rt, "elish-speaker-dsp.shm")
+    return f"/tmp/elish-speaker-dsp-{os.getuid()}.shm"
+
+
+def clamp(val, lo, hi):
+    return max(lo, min(hi, float(val)))
+
+
+def normalize_config(raw):
+    cfg = default_config()
+    if isinstance(raw, dict):
+        cfg["bypass_dsp"] = bool(raw.get("bypass_dsp", False))
+        cfg["intensity"] = clamp(raw.get("intensity", 100.0), 0.0, 150.0)
+        cfg["virtual_bass"] = clamp(raw.get("virtual_bass", 100.0), 0.0, 150.0)
+        geq = raw.get("geq_db", [0.0] * GEQ_BANDS)
+        if isinstance(geq, list) and len(geq) == GEQ_BANDS:
+            cfg["geq_db"] = [clamp(v, -12.0, 12.0) for v in geq]
+    return cfg
+
+
+def load_config():
+    path = config_path()
+    if not os.path.exists(path):
+        return default_config()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return normalize_config(json.load(fh))
+    except (OSError, ValueError):
+        return default_config()
+
+
+def save_config(cfg):
+    path = config_path()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def write_shm(cfg):
+    path = shm_path()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        st = os.fstat(fd)
+        if st.st_size < SHM_SIZE:
+            os.ftruncate(fd, SHM_SIZE)
+        mm = mmap.mmap(fd, SHM_SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        try:
+            magic, version, seq = struct.unpack_from("<III", mm, 0)
+            if magic != SHM_MAGIC or version != SHM_VERSION:
+                seq = 0
+            # Seqlock write: odd seq -> write payload -> even seq
+            odd_seq = (seq + 1) | 1
+            even_seq = (odd_seq + 1) & 0xFFFFFFFF
+            struct.pack_into("<III", mm, 0, SHM_MAGIC, SHM_VERSION, odd_seq)
+            payload = struct.pack(
+                "<Iff10f8f",
+                1 if cfg["bypass_dsp"] else 0,
+                clamp(cfg["intensity"], 0.0, 150.0) / 100.0,
+                clamp(cfg["virtual_bass"], 0.0, 150.0) / 100.0,
+                *[clamp(v, -12.0, 12.0) for v in cfg["geq_db"]],
+                *([0.0] * 8),
+            )
+            mm[12 : 12 + len(payload)] = payload
+            struct.pack_into("<I", mm, 8, even_seq)
+            mm.flush()
+        finally:
+            mm.close()
+    finally:
+        os.close(fd)
+
+
+def read_shm():
+    path = shm_path()
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(SHM_SIZE)
+        if len(data) < SHM_SIZE:
+            return None
+        fields = struct.unpack(SHM_FMT, data)
+        magic, version, seq, bypass, intensity, vb = fields[:6]
+        if magic != SHM_MAGIC or version != SHM_VERSION:
+            return None
+        geq = list(fields[6 : 6 + GEQ_BANDS])
+        return {
+            "seq": seq,
+            "bypass_dsp": bool(bypass),
+            "intensity": round(intensity * 100.0, 2),
+            "virtual_bass": round(vb * 100.0, 2),
+            "geq_db": [round(v, 2) for v in geq],
+        }
+    except OSError:
+        return None
+
+
+def resolve_band(token):
+    t = str(token).strip().lower()
+    if t.endswith("hz"):
+        t = t[:-2]
+    try:
+        num = int(t)
+    except ValueError:
+        raise ValueError(f"invalid band or frequency: {token}")
+    if 0 <= num < GEQ_BANDS:
+        return num
+    if num in GEQ_FREQS:
+        return GEQ_FREQS.index(num)
+    raise ValueError(f"unknown band index (0-9) or frequency ({GEQ_FREQS}): {token}")
+
+
+def cmd_status(args):
+    cfg = load_config()
+    live = read_shm()
+    if args.json:
+        print(json.dumps({"config": cfg, "live_shm": live, "config_path": config_path(), "shm_path": shm_path()}, indent=2))
+        return 0
+    src = live if live is not None else cfg
+    print(f"DSP state     : {'BYPASSED (safety limiter active)' if src['bypass_dsp'] else 'ACTIVE (Audio X + Virtual Bass + GEQ)'}")
+    print(f"Intensity     : {src['intensity']:.1f}%")
+    print(f"Virtual Bass  : {src['virtual_bass']:.1f}%")
+    eq_str = " ".join(f"{f}Hz:{v:+.1f}" for f, v in zip(GEQ_FREQS, src["geq_db"]))
+    print(f"User GEQ (dB) : {eq_str}")
+    print(f"Config file   : {config_path()}")
+    print(f"Live SHM      : {shm_path()} ({'synced seq=' + str(live['seq']) if live else 'not initialized'})")
+    return 0
+
+
+def cmd_bypass(args):
+    cfg = load_config()
+    cfg["bypass_dsp"] = args.state == "on"
+    save_config(cfg)
+    write_shm(cfg)
+    print(f"Audio X DSP bypass: {'ON (safety compressor/limiter remains active)' if cfg['bypass_dsp'] else 'OFF (Audio X active)'}")
+    return 0
+
+
+def cmd_set(args):
+    cfg = load_config()
+    changed = False
+    if args.intensity is not None:
+        cfg["intensity"] = clamp(args.intensity, 0.0, 150.0)
+        changed = True
+    if args.virtual_bass is not None:
+        cfg["virtual_bass"] = clamp(args.virtual_bass, 0.0, 150.0)
+        changed = True
+    if not changed:
+        print("error: specify --intensity and/or --virtual-bass", file=sys.stderr)
+        return 2
+    save_config(cfg)
+    write_shm(cfg)
+    print(f"Updated: intensity={cfg['intensity']:.1f}%, virtual_bass={cfg['virtual_bass']:.1f}%")
+    return 0
+
+
+def cmd_eq(args):
+    cfg = load_config()
+    if args.flat:
+        cfg["geq_db"] = [0.0] * GEQ_BANDS
+    elif args.all is not None:
+        parts = [p.strip() for p in args.all.split(",") if p.strip() != ""]
+        if len(parts) != GEQ_BANDS:
+            print(f"error: --all requires exactly {GEQ_BANDS} comma-separated dB values", file=sys.stderr)
+            return 2
+        cfg["geq_db"] = [clamp(float(p), -12.0, 12.0) for p in parts]
+    elif args.band is not None and args.gain is not None:
+        idx = resolve_band(args.band)
+        cfg["geq_db"][idx] = clamp(args.gain, -12.0, 12.0)
+    else:
+        print("error: use 'eq <band|freq> <dB>', 'eq --all v0,...,v9', or 'eq --flat'", file=sys.stderr)
+        return 2
+    save_config(cfg)
+    write_shm(cfg)
+    eq_str = " ".join(f"{f}Hz:{v:+.1f}" for f, v in zip(GEQ_FREQS, cfg["geq_db"]))
+    print(f"User GEQ (dB): {eq_str}")
+    return 0
+
+
+def cmd_reset(_args):
+    cfg = default_config()
+    save_config(cfg)
+    write_shm(cfg)
+    print("Reset elish-speaker-dsp to default Audio X tuning.")
+    return 0
+
+
+def cmd_restore(_args):
+    cfg = load_config()
+    write_shm(cfg)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="elish-speaker-dsp-ctl",
+        description="Live control CLI for elish-speaker-dsp (Audio X speaker DSP)",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_status = sub.add_parser("status", help="Show current DSP status and GEQ")
+    p_status.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_status.set_defaults(func=cmd_status)
+
+    p_bypass = sub.add_parser("bypass", help="Toggle Audio X DSP bypass (safety limiter stays active)")
+    p_bypass.add_argument("state", choices=["on", "off"])
+    p_bypass.set_defaults(func=cmd_bypass)
+
+    p_set = sub.add_parser("set", help="Set Audio X intensity and/or Virtual Bass strength (0-150%%)")
+    p_set.add_argument("--intensity", type=float, help="Audio X curve intensity (0-150%%)")
+    p_set.add_argument("--virtual-bass", type=float, help="Virtual Bass strength (0-150%%)")
+    p_set.set_defaults(func=cmd_set)
+
+    p_eq = sub.add_parser("eq", help="Adjust 10-band User GEQ (-12 to +12 dB)")
+    p_eq.add_argument("band", nargs="?", help="Band index (0-9) or frequency (31..16000)")
+    p_eq.add_argument("gain", nargs="?", type=float, help="Gain in dB (-12..+12)")
+    p_eq.add_argument("--all", help="Comma-separated list of 10 dB values")
+    p_eq.add_argument("--flat", action="store_true", help="Reset all 10 GEQ bands to 0 dB")
+    p_eq.set_defaults(func=cmd_eq)
+
+    p_reset = sub.add_parser("reset", help="Reset all settings to Audio X defaults")
+    p_reset.set_defaults(func=cmd_reset)
+
+    p_restore = sub.add_parser("restore", help="Load saved config into live SHM")
+    p_restore.set_defaults(func=cmd_restore)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

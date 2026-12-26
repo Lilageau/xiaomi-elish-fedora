@@ -1,30 +1,87 @@
 #!/usr/bin/bash
-# Switch the panel between SDR (default) and BT.2100.
+# Switch the panel between SDR and HDR on GNOME (gdctl) or Denial (denialctl).
 #
-# The kernel publishes an HDR capable EDID plus Colorspace/HDR_OUTPUT_METADATA
-# on DSI-1 and tone maps PQ onto the panel, but Mutter has no UI for the colour
-# mode, so this wraps gdctl. SDR content in bt2100 sits at a quarter of the panel
-# peak by design; use it for HDR material, not as a desktop default.
+# GNOME 51.2: wraps `gdctl set -L -M DSI-1 --primary --color-mode bt2100`.
+#   With kernel patches 0005 (stock 500 cd/m^2 EDID) and 0030 (hdr_curve=4 auto
+#   ST.2084 PQ->500 nit P3 tone map), bt2100 tone-maps PQ cleanly in hardware.
+# Denial: wraps `denialctl color hdr DSI-1 on <white> srgb` so Denial's 16-bit
+#   AB4H pipeline tone-maps HDR directly to the SDR panel signal (use `on-pq`
+#   to emit raw BT.2020 PQ for debugging msm.hdr_curve).
 set -euo pipefail
 
 CONNECTOR=${ELISH_HDR_CONNECTOR:-DSI-1}
+BACKEND_OVERRIDE=${ELISH_HDR_BACKEND:-auto}
 
 usage() {
-    echo "usage: ${0##*/} [on|off|status]" >&2
-    echo "  on      switch ${CONNECTOR} to BT.2100" >&2
-    echo "  off     switch back to the default SDR mode" >&2
-    echo "  status  show the current and supported colour modes" >&2
+    cat >&2 <<EOF
+usage: ${0##*/} [on [WHITE]|on-pq [WHITE]|off|status]
+  on [WHITE]     enable HDR (GNOME: bt2100; Denial: srgb tone-map, default 203 nit)
+  on-pq [WHITE]  enable raw BT.2020 PQ HDR output (Denial debug / msm.hdr_curve)
+  off            switch back to SDR default
+  status         show current HDR / colour mode state
+EOF
     exit 2
 }
 
-case "${1:-status}" in
-    on)
-        exec gdctl set -L -M "$CONNECTOR" --primary --color-mode bt2100
+detect_backend() {
+    case "$BACKEND_OVERRIDE" in
+        gnome|denial)
+            printf '%s\n' "$BACKEND_OVERRIDE"
+            return 0
+            ;;
+        auto)
+            if command -v denialctl >/dev/null 2>&1 && denialctl color >/dev/null 2>&1; then
+                printf 'denial\n'
+                return 0
+            fi
+            printf 'gnome\n'
+            return 0
+            ;;
+        *)
+            echo "error: invalid ELISH_HDR_BACKEND '$BACKEND_OVERRIDE' (expected auto|gnome|denial)" >&2
+            return 1
+            ;;
+    esac
+}
+
+BACKEND=$(detect_backend)
+CMD=${1:-status}
+
+gnome_set_color_mode() {
+    local mode=$1
+    local show scale="" transform=""
+    show=$(gdctl show 2>/dev/null || true)
+    scale=$(printf '%s\n' "$show" | sed -n 's/.*Scale:[[:space:]]*\([0-9.]*\).*/\1/p' | head -n 1)
+    transform=$(printf '%s\n' "$show" | sed -n 's/.*Transform:[[:space:]]*\([a-z0-9-]*\).*/\1/p' | head -n 1)
+    local args=(set -L -M "$CONNECTOR" --primary)
+    [ -n "$scale" ] && args+=(--scale "$scale")
+    [ -n "$transform" ] && args+=(--transform "$transform")
+    args+=(--color-mode "$mode")
+    exec gdctl "${args[@]}"
+}
+
+case "$BACKEND:$CMD" in
+    denial:on)
+        white=${2:-203}
+        exec denialctl color hdr "$CONNECTOR" on "$white" srgb
         ;;
-    off)
-        exec gdctl set -L -M "$CONNECTOR" --primary --color-mode default
+    denial:on-pq)
+        white=${2:-203}
+        exec denialctl color hdr "$CONNECTOR" on "$white" bt2020
         ;;
-    status)
+    denial:off)
+        exec denialctl color hdr "$CONNECTOR" off
+        ;;
+    denial:status)
+        exec denialctl color hdr
+        ;;
+    gnome:on|gnome:on-pq)
+        gnome_set_color_mode bt2100
+        ;;
+    gnome:off)
+        gnome_set_color_mode default
+        ;;
+    gnome:status)
         exec gdctl show --verbose \
             | grep -E 'color-mode|supported-color-modes'
         ;;

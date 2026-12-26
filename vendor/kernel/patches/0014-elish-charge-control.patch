@@ -1,0 +1,298 @@
+Subject: [PATCH] power: supply: elish: add charge pause and limit controls
+
+The SC8551 charge manager exposes safety controls, but userspace has no
+interface to pause charging or hold it at a selected state of charge.
+Add two debugfs controls that the system service drives:
+
+- charge_limit: 0 disables the limit, 1..100 holds charging once the pack
+  reaches that SOC and re-arms 2 percentage points lower so the pack does
+  not cycle on a one-percent boundary.
+- charge_paused: hold charging immediately, independent of SOC.
+
+Both controls stop the pumps, exit the PPS contract, suspend the SMB5
+input and report a read-only charge_hold state.  While held, thermal
+protection keeps monitoring the pack; releasing the hold restores SMB5
+and lets the normal fast-charge state machine renegotiate PPS.  A
+configured charge policy also keeps charging off during suspend instead
+of letting the SMB5 charge autonomously past the limit; release and the
+first regulation tick restore charging.  Charge limit does not replace
+the existing 80 % CV/topoff handoff: reaching topoff while held arms it so
+resume uses the SMB5 path.
+
+The driver still defaults to no hold, so existing behavior is unchanged
+until the service writes the new controls.
+---
+--- a/drivers/power/supply/sc8551_cp_manager.c
++++ b/drivers/power/supply/sc8551_cp_manager.c
+@@ -46,6 +46,8 @@
+ /* hand CV/top-off back to the SMB5 before the cell is full */
+ #define SC8551_CPM_TOPOFF_SOC	85
+ #define SC8551_CPM_RECHARGE_DELTA	5
++/* charge limit hysteresis (percentage points below the limit) */
++#define SC8551_CPM_LIMIT_REARM_DELTA	2
+ /* fast-charge power-collapse cutoff */
+ #define SC8551_CPM_LOWP_MW	8000
+ #define SC8551_CPM_LOWP_SOC	70
+@@ -105,6 +107,11 @@
+ 	bool thermal_lock;
+ 	bool sensor_fault;
+ 	bool suspended;
++	/* user charge policy (debugfs) */
++	u32 charge_limit;	/* 0 = off, else hold at this SOC */
++	bool charge_paused;
++	bool charge_held;
++	bool limit_hold;
+ 	u32 fault_count;
+ 	unsigned long last_req;
+ 	u32 no_ibus_ticks;
+@@ -329,6 +336,71 @@
+ 	}
+ }
+ 
++static bool sc8551_cpm_update_user_hold(struct sc8551_cpm *cpm, int soc)
++{
++	bool paused = READ_ONCE(cpm->charge_paused);
++	u32 limit = READ_ONCE(cpm->charge_limit);
++
++	if (!limit) {
++		cpm->limit_hold = false;
++	} else if (cpm->limit_hold) {
++		if (soc <= (int)limit - SC8551_CPM_LIMIT_REARM_DELTA)
++			cpm->limit_hold = false;
++	} else if (soc >= (int)limit) {
++		cpm->limit_hold = true;
++	}
++
++	if (paused || (limit && cpm->limit_hold)) {
++		if (!cpm->charge_held) {
++			if (paused)
++				dev_info(cpm->dev,
++					 "charging paused by user control\n");
++			else
++				dev_info(cpm->dev,
++					 "SOC %d%% reached charge limit %u%%: charging held\n",
++					 soc, limit);
++		}
++		return true;
++	}
++
++	return false;
++}
++
++static void sc8551_cpm_apply_user_hold(struct sc8551_cpm *cpm, int online)
++{
++	sc8551_cpm_pump_off(cpm);
++	if (online == TCPM_PSY_OFFLINE) {
++		cpm->pps_on = false;
++		cpm->pps_tried = false;
++		cpm->topoff = false;
++	} else if (cpm->pps_on) {
++		if (!sc8551_cpm_tcpm_set(cpm, POWER_SUPPLY_PROP_ONLINE,
++					TCPM_PSY_FIXED_ONLINE))
++			cpm->pps_on = false;
++	}
++	if (!cpm->smb5_stopped) {
++		sc8551_cpm_smb5_sync(cpm, false, 0);
++		cpm->smb5_stopped = true;
++	}
++	cpm->charge_held = true;
++	cpm->lowp = false;
++	cpm->power_mw_smooth = 0;
++	cpm->no_ibus_ticks = 0;
++	cpm->target_fcc_ua = SC8551_CPM_FCC_START_UA;
++}
++
++static void sc8551_cpm_release_user_hold(struct sc8551_cpm *cpm, int online)
++{
++	cpm->charge_held = false;
++	cpm->target_fcc_ua = SC8551_CPM_FCC_START_UA;
++	cpm->pps_tried = false;
++	if (online != TCPM_PSY_OFFLINE) {
++		sc8551_cpm_smb5_sync(cpm, true, QCOM_SMB5_ICL);
++		cpm->smb5_stopped = false;
++	}
++	dev_info(cpm->dev, "charging resumed (charge control released)\n");
++}
++
+ /* ------------------------------------------------------------------ */
+ /* closed-loop regulation                                             */
+ /* ------------------------------------------------------------------ */
+@@ -346,6 +418,7 @@
+ 	int vbat_mv, fv_mv, ibat_ma;
+ 	int step, s;
+ 	u32 new_volt_mv, new_curr_ma;
++	bool hold, thermal_hold;
+ 
+ 	if (!READ_ONCE(cpm->auto_mode) || READ_ONCE(cpm->suspended))
+ 		return;
+@@ -369,7 +442,10 @@
+ 				 "gauge read failed: pumps off, SMB5 fallback\n");
+ 		cpm->sensor_fault = true;
+ 		cpm->pps_tried = true;
+-		sc8551_cpm_fallback_smb5(cpm, online, QCOM_SMB5_ICL);
++		if (READ_ONCE(cpm->charge_paused) || cpm->charge_held)
++			sc8551_cpm_apply_user_hold(cpm, online);
++		else
++			sc8551_cpm_fallback_smb5(cpm, online, QCOM_SMB5_ICL);
+ 		goto resched;
+ 	}
+ 	if (cpm->sensor_fault) {
+@@ -377,6 +453,9 @@
+ 		cpm->pps_tried = false;
+ 	}
+ 
++	hold = sc8551_cpm_update_user_hold(cpm, soc);
++
++	thermal_hold = false;
+ 	if (temp >= cpm->cutoff_temp) {
+ 		if (!cpm->thermal_lock)
+ 			dev_warn(cpm->dev,
+@@ -384,22 +463,40 @@
+ 				 temp, cpm->cutoff_temp);
+ 		cpm->thermal_lock = true;
+ 		cpm->pps_tried = true;
+-		sc8551_cpm_fallback_smb5(cpm, online, QCOM_SMB5_ICL_THERMAL);
+-		goto resched;
+-	}
+-	if (cpm->thermal_lock) {
++		thermal_hold = true;
++	} else if (cpm->thermal_lock) {
+ 		if (temp >= cpm->max_temp) {
+-			sc8551_cpm_fallback_smb5(cpm, online,
+-						 QCOM_SMB5_ICL_THERMAL);
+-			goto resched;
++			thermal_hold = true;
++		} else {
++			cpm->thermal_lock = false;
++			cpm->pps_tried = false;
++			if (online != TCPM_PSY_OFFLINE && !hold)
++				sc8551_cpm_smb5_sync(cpm, true, QCOM_SMB5_ICL);
++			dev_info(cpm->dev,
++				 "battery %d deci-degC cooled below %d: fast charge allowed again\n",
++				 temp, cpm->max_temp);
+ 		}
+-		cpm->thermal_lock = false;
+-		cpm->pps_tried = false;
+-		if (online != TCPM_PSY_OFFLINE)
+-			sc8551_cpm_smb5_sync(cpm, true, QCOM_SMB5_ICL);
+-		dev_info(cpm->dev,
+-			 "battery %d deci-degC cooled below %d: fast charge allowed again\n",
+-			 temp, cpm->max_temp);
++	}
++
++	if (hold) {
++		if (online != TCPM_PSY_OFFLINE && !cpm->topoff &&
++		    soc >= (int)cpm->topoff_soc) {
++			cpm->topoff = true;
++			cpm->topoff_jiffies = jiffies;
++			cpm->pps_tried = true;
++			dev_info(cpm->dev,
++				 "SOC %d%%: topoff armed while charging held\n", soc);
++		}
++		sc8551_cpm_apply_user_hold(cpm, online);
++		goto resched;
++	}
++
++	if (cpm->charge_held)
++		sc8551_cpm_release_user_hold(cpm, online);
++
++	if (thermal_hold) {
++		sc8551_cpm_fallback_smb5(cpm, online, QCOM_SMB5_ICL_THERMAL);
++		goto resched;
+ 	}
+ 
+ 	/* ---- automatic attach / detach state machine ---- */
+@@ -1006,6 +1103,64 @@
+ DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_topoff_fops, sc8551_cpm_topoff_get,
+ 			 sc8551_cpm_topoff_set, "%llu\n");
+ 
++static int sc8551_cpm_charge_limit_get(void *data, u64 *val)
++{
++	struct sc8551_cpm *cpm = data;
++
++	*val = READ_ONCE(cpm->charge_limit);
++	return 0;
++}
++
++static int sc8551_cpm_charge_limit_set(void *data, u64 val)
++{
++	struct sc8551_cpm *cpm = data;
++
++	if (val > 100)
++		return -EINVAL;
++	WRITE_ONCE(cpm->charge_limit, val);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_charge_limit_fops,
++			 sc8551_cpm_charge_limit_get,
++			 sc8551_cpm_charge_limit_set, "%llu\n");
++
++static int sc8551_cpm_charge_paused_get(void *data, u64 *val)
++{
++	struct sc8551_cpm *cpm = data;
++
++	*val = READ_ONCE(cpm->charge_paused);
++	return 0;
++}
++
++static int sc8551_cpm_charge_paused_set(void *data, u64 val)
++{
++	struct sc8551_cpm *cpm = data;
++
++	WRITE_ONCE(cpm->charge_paused, !!val);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_charge_paused_fops,
++			 sc8551_cpm_charge_paused_get,
++			 sc8551_cpm_charge_paused_set, "%llu\n");
++
++/* 0 = charging allowed, 1 = paused, 2 = limit hold, 3 = suspend hold */
++static int sc8551_cpm_charge_hold_get(void *data, u64 *val)
++{
++	struct sc8551_cpm *cpm = data;
++
++	if (!READ_ONCE(cpm->charge_held))
++		*val = 0;
++	else if (READ_ONCE(cpm->charge_paused))
++		*val = 1;
++	else if (READ_ONCE(cpm->limit_hold))
++		*val = 2;
++	else
++		*val = 3;
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(sc8551_cpm_charge_hold_fops,
++			 sc8551_cpm_charge_hold_get, NULL, "%llu\n");
++
+ static int sc8551_cpm_max_temp_get(void *data, u64 *val)
+ {
+ 	struct sc8551_cpm *cpm = data;
+@@ -1168,6 +1323,12 @@
+ 			    &sc8551_cpm_fcc_fops);
+ 	debugfs_create_file("topoff_soc", 0600, cpm->dbgfs, cpm,
+ 			    &sc8551_cpm_topoff_fops);
++	debugfs_create_file("charge_limit", 0600, cpm->dbgfs, cpm,
++			    &sc8551_cpm_charge_limit_fops);
++	debugfs_create_file("charge_paused", 0600, cpm->dbgfs, cpm,
++			    &sc8551_cpm_charge_paused_fops);
++	debugfs_create_file("charge_hold", 0400, cpm->dbgfs, cpm,
++			    &sc8551_cpm_charge_hold_fops);
+ 	debugfs_create_file("max_temp", 0600, cpm->dbgfs, cpm,
+ 			    &sc8551_cpm_max_temp_fops);
+ 	debugfs_create_file("cutoff_temp", 0600, cpm->dbgfs, cpm,
+@@ -1323,8 +1484,13 @@
+ 	cancel_delayed_work_sync(&cpm->reg_work);
+ 	sc8551_cpm_keepalive_stop(cpm);
+ 	mutex_lock(&cpm->lock);
+-	sc8551_cpm_fallback_smb5(cpm, TCPM_PSY_FIXED_ONLINE, QCOM_SMB5_ICL);
+-	cpm->pps_tried = true;
++	if (READ_ONCE(cpm->charge_paused) || READ_ONCE(cpm->charge_limit)) {
++		sc8551_cpm_apply_user_hold(cpm, TCPM_PSY_FIXED_ONLINE);
++	} else {
++		sc8551_cpm_fallback_smb5(cpm, TCPM_PSY_FIXED_ONLINE,
++					  QCOM_SMB5_ICL);
++		cpm->pps_tried = true;
++	}
+ 	mutex_unlock(&cpm->lock);
+ 	return 0;
+ }

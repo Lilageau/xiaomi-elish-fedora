@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Display Color
+Name[zh_CN]=屏幕色彩
+Comment=Stock display color calibration, HDR, Eye Care, and panel CABC
+Comment[zh_CN]=原厂屏幕校色、HDR、护眼模式与面板 CABC 控制
+Exec=/usr/local/bin/elish-display-color-app
+Icon=preferences-desktop-display-symbolic
+Terminal=false
+Categories=Settings;HardwareSettings;GTK;
+Keywords=display;color;icc;hdr;eyecare;night;cabc;calibration;
+Keywords[zh_CN]=屏幕;色彩;校色;护眼;夜览;背光;CABC;HDR;
+StartupNotify=true
+StartupWMClass=org.elish.DisplayColor

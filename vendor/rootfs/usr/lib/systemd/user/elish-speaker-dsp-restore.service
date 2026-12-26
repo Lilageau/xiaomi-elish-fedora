@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore elish-speaker-dsp Audio X parameters into live SHM
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/elish-speaker-dsp-ctl restore
+
+[Install]
+WantedBy=default.target

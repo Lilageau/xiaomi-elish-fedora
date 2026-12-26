@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Elish Camera
+Name[zh_CN]=小米平板相机
+Comment=Full-resolution 13MP/8MP camera with autofocus and flash for xiaomi-elish
+Comment[zh_CN]=小米平板 5 Pro 全分辨率相机（支持自动对焦与闪光灯）
+Exec=/usr/local/bin/elish-camera
+Icon=camera-photo-symbolic
+Terminal=false
+Categories=AudioVideo;Photography;GTK;
+StartupWMClass=org.elish.Camera
