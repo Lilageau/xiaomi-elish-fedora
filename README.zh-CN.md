@@ -19,9 +19,9 @@ ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4 Fedora 根分区)
 fedora-elish/
 ├── scripts/                # 构建与刷机脚本
 │   ├── build-uboot.sh      #   ⓪ U-Boot 构建（可复用原项目产物，见下）
-│   ├── scripts/build-kernel.sh     #   ① 内核构建（Image/dtbs/modules）
-│   ├── scripts/build-rootfs.sh     #   ② rootfs 构建（固件树/服务/本地包注入 + initramfs）
-│   ├── scripts/build-esp.sh        #   ③ ESP 镜像构建（systemd-boot + 内核 + initramfs + DTB）
+│   ├── build-kernel.sh     #   ① 内核构建（Image/dtbs/modules）
+│   ├── build-rootfs.sh     #   ② rootfs 构建（固件树/服务/本地包注入 + initramfs）
+│   ├── build-esp.sh        #   ③ ESP 镜像构建（systemd-boot + 内核 + initramfs + DTB）
 │   ├── build-update.sh     #   ④ 增量更新包组装（确定性 tar.gz，见 §四）
 │   ├── update.sh           #   设备端增量更新脚本（随增量包分发）
 │   ├── update-package-README.md.in # 增量包内 README 模板
@@ -30,7 +30,8 @@ fedora-elish/
 │   ├── kernel/             #   pmOS 内核 base config + 34 个设备补丁 + config fragment
 │   │   ├── config-postmarketos-qcom-sm8250.aarch64
 │   │   ├── fragments/      #   Fedora 版内核 config fragment（ext4/btrfs 保留/landlock/蓝牙/THP/温控/相机/Debug/充电/指纹/ThinLTO/GPS/no-BTF）
-│   │   └── patches/        #   0001–0034 设备补丁 + series
+│   │   └── patches/        #   0001–0034 设备补丁
+│   ├── patches/            #   qsee-supplicant RPMB/Gatekeeper 补丁（build-rootfs 4e 段使用）
 │   ├── rootfs/             #   elish-* 设备服务/脚本/UCM/dconf（含防砖服务 elish-mark-boot.service）
 │   ├── packages/patches/   #   libssc / iio-sensor-proxy / libgtop 本地包补丁
 │   ├── rpm/                #   elish-libcamera-tuning（libcamera SoftISP 调优，%config(noreplace)）

@@ -20,9 +20,9 @@ ABL → boot_b(U-Boot) → esp(systemd-boot) → linux(ext4 Fedora root)
 fedora-elish/
 ├── scripts/                # build & flashing scripts
 │   ├── build-uboot.sh      #   ⓪ U-Boot build (can reuse the upstream artifact, see below)
-│   ├── scripts/build-kernel.sh     #   ① kernel build (Image / dtbs / modules)
-│   ├── scripts/build-rootfs.sh     #   ② rootfs build (firmware tree / services / local packages + initramfs)
-│   ├── scripts/build-esp.sh        #   ③ ESP image build (systemd-boot + kernel + initramfs + DTB)
+│   ├── build-kernel.sh     #   ① kernel build (Image / dtbs / modules)
+│   ├── build-rootfs.sh     #   ② rootfs build (firmware tree / services / local packages + initramfs)
+│   ├── build-esp.sh        #   ③ ESP image build (systemd-boot + kernel + initramfs + DTB)
 │   ├── build-update.sh     #   ④ incremental update package assembly (deterministic tar.gz, see §4)
 │   ├── update.sh           #   on-device incremental update script (shipped in the update package)
 │   ├── update-package-README.md.in # README template inside the update package
@@ -31,7 +31,8 @@ fedora-elish/
 │   ├── kernel/             #   pmOS kernel base config + 34 device patches + config fragments
 │   │   ├── config-postmarketos-qcom-sm8250.aarch64
 │   │   ├── fragments/      #   Fedora kernel config fragments (ext4/btrfs-kept/landlock/bluetooth/THP/thermal/camera/debug/charge/fingerprint/ThinLTO/GPS/no-BTF)
-│   │   └── patches/        #   device patches 0001–0034 + series
+│   │   └── patches/        #   device patches 0001–0034
+│   ├── patches/            #   qsee-supplicant RPMB/Gatekeeper patch (used by build-rootfs stage 4e)
 │   ├── rootfs/             #   elish-* device services/scripts/UCM/dconf (incl. anti-brick service elish-mark-boot.service)
 │   ├── packages/patches/   #   local package patches for libssc / iio-sensor-proxy / libgtop
 │   ├── rpm/                #   elish-libcamera-tuning (libcamera SoftISP tuning, %config(noreplace))
