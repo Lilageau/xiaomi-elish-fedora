@@ -5,14 +5,14 @@
 # 把旧版本设备增量更新到 UPDATE_TO（内核版本见 UPDATE-META，同内核补丁级时
 # 版本号不变）。除内核三件套外，同步部署 rootfs/ESP 增量，不碰 /home：
 #   1. 内核模块  → /lib/modules/<KERNEL_TO>（原位替换，先备份）
-#   2. 内核件    → esp 分区 /vmlinuz /initramfs.img /dtbs（4 个 DTB：csot/boe
-#                  × fpc 有无；挂载后原位替换，先备份）
+#   2. 内核件    → esp 分区 /vmlinuz /initramfs.img /dtbs（4 个 DTB：面板
+#                  csot/boe × 指纹芯片 Goodix/FPC，挂载后原位替换，先备份）
 #   3. dnf 源    → /usr/share/dnf5/repos.d/ 固化 USTC（幂等，已改过则跳过）
 #   4. rootfs 增量（可选，包内含 MANIFEST 时）：elish-* 用户态全量对等
 #      （充电控制/显示色彩/扬声器 DSP/GNSS/相机引擎/QSEE 指纹栈/调优 YAML 等，
 #      含 ladspa 插件与编译件；覆盖前自动备份）
 #   5. esp 引导项（可选，包内含时）：全部 loader entry
-#      （csot/boe × fpc × 常规/debug，共 8 个）
+#      （面板 × 指纹芯片 × 常规/debug，共 8 个）
 #   6. 版本标记  → /etc/elish-version（写入 UPDATE_TO，用于防重复执行）
 #
 # 用法（设备上，root）：
@@ -144,7 +144,7 @@ else
     for f in vmlinuz initramfs.img; do
         [ -f "$MNT/$f" ] && cp -f "$MNT/$f" "$BACKUP/boot/$f" 2>/dev/null
     done
-    # DTB 备份：包内有的全部备份（4 个：csot/boe × fpc 有无）
+    # DTB 备份：包内有的全部备份（4 个：面板 × 指纹芯片）
     for d in "$PKG_DIR"/boot/dtbs/qcom/*.dtb; do
         [ -f "$d" ] || continue
         b="$(basename "$d")"

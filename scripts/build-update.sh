@@ -14,7 +14,7 @@
 #                                      （与 build-rootfs.sh 同套排除项）+ 构建树
 #                                      内编译件（ladspa/airoha/camera-engine/qsee）
 #     esp-delta/loader/entries/*.conf ← output/esp/ 镜像内全部 loader entry
-#                                      （8 个：csot/boe × fpc × 常规/debug）
+#                                      （8 个：面板 × 指纹芯片 × 常规/debug）
 #     UPDATE-META / README.md / SHA256SUMS ← 本脚本按版本参数生成
 #
 #   设计：rootfs 增量按「全量对等」取件（而非最小 diff）——设备无论处在哪个

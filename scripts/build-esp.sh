@@ -14,10 +14,12 @@
 #                [--dtb-csot-fpc <file> --dtb-boe-fpc <file>]
 #                --out-dir <dir> [--panel csot|boe|both] [--cmdline "..."]
 #                [--efi <BOOTAA64.EFI>]
-#   --dtb-csot / --dtb-boe 均必填；--dtb-*-fpc 可选（指纹硬件变体）。
+#   --dtb-csot / --dtb-boe 均必填；--dtb-*-fpc 可选（FPC 指纹芯片变体——
+#   量产机指纹传感器为 Goodix GF3626 / FPC 二选一、互斥启用；不传 fpc 参数时
+#   镜像仅含 Goodix 变体的 2 个 DTB）。
 #   镜像内放全部已提供 DTB + 对应 entry（每变体：常规 + debug），
 #   仅 loader.conf default 随 --panel 变化
-#   （刷错面板仍可在 boot menu 救回）。debug 条目带 elish.debug=1（Debug Mode
+#   （刷错面板或指纹芯片变体仍可在 boot menu 救回）。debug 条目带 elish.debug=1（Debug Mode
 #   观测：挂死/锁死检测器 + elish-debug.service），日常条目以 nowatchdog 关闭检测器。
 #
 # --efi 可省略：缺省自动从 Fedora 仓库下载 systemd-boot-unsigned rpm 并提取
@@ -157,10 +159,11 @@ build_one() { # $1=panel
   def="fedora-elish-$panel.conf"
   printf 'default %s\ntimeout 3\nconsole-mode max\neditor no\n' "$def" >"$work/loader/loader.conf"
 
-  # 容错：放进所有已提供的面板 DTB + 对应 entry（每变体：常规 + debug），
+  # 容错：放进所有已提供的变体 DTB + 对应 entry（每变体：常规 + debug），
   # 仅 loader.conf 的 default 指向当前面板。这样即使刷错面板
   # （csot/boe 混淆），镜像里仍有另一面板的 DTB + entry，可在 boot menu 手动选
-  # 对应 entry 救回。fpc 变体（指纹硬件）同理。
+  # 对应 entry 救回。指纹芯片变体（Goodix 基础版 / FPC 版）同理——fpc DTB
+  # 启用 fingerprint-fpc 节点并禁用 goodix 节点，非 fpc DTB 反之。
   [ -f "$DTB_CSOT" ] || die "缺 DTB_CSOT: ${DTB_CSOT:-（未传 --dtb-csot）}"
   [ -f "$DTB_BOE" ]  || die "缺 DTB_BOE: ${DTB_BOE:-（未传 --dtb-boe）}"
   # 收集全部可用变体

@@ -112,11 +112,15 @@ bash scripts/build-rootfs.sh            # add --skip-download if the image is al
 
 # ③ ESP → output/esp/esp-csot.img
 #    --efi is optional: it auto-downloads systemd-boot and extracts it to output/efi/BOOTAA64.EFI
+#    --dtb-*-fpc are optional: the FPC fingerprint-sensor variants (omit them and the
+#    image only carries the 2 Goodix-variant DTBs)
 bash scripts/build-esp.sh \
   --kernel  output/kernel/Image \
   --initrd  output/initramfs/initramfs-7.3.8.img \
   --dtb-csot output/kernel/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb \
   --dtb-boe  output/kernel/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb \
+  --dtb-csot-fpc output/kernel/dtbs/qcom/sm8250-xiaomi-elish-csot-fpc.dtb \
+  --dtb-boe-fpc  output/kernel/dtbs/qcom/sm8250-xiaomi-elish-boe-fpc.dtb \
   --out-dir output/esp \
   --panel   csot
 ```
@@ -126,7 +130,7 @@ The three flashing artifacts come together as:
 | Artifact | Target partition | Purpose |
 |----------|------------------|---------|
 | `output/uboot/u-boot.img` | `boot_b` | U-Boot (first stage of the A/B boot chain) |
-| `output/esp/esp-csot.img` / `esp-boe.img` | `esp` | systemd-boot + kernel + initramfs + DTB (pick one per panel) |
+| `output/esp/esp-csot.img` / `esp-boe.img` | `esp` | systemd-boot + kernel + initramfs + 4 DTBs (all panel × fingerprint-chip variants shipped; pick one in the boot menu) |
 | `output/rootfs/rootfs.img` | `linux` | Fedora ext4 root partition |
 
 Flashing and on-device verification: see `docs/Installation-Guide.md` (manual partitioning + Windows one-click flash).
@@ -191,10 +195,10 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash scripts/build-rootfs.sh
 - ✅ Anti-brick slot marking fixed: `elish-mark-boot` now passes slot _b explicitly (a no-arg `qbootctl` falls back to the GPT active bit and could mark Android's slot)
 - ✅ U-Boot patch 0002 (systemd-boot-first): the independent path `\EFI\systemd\systemd-bootaa64.efi` is tried before the fallback file, so Windows bcdboot overwriting `\EFI\BOOT\BOOTAA64.EFI` no longer breaks Linux boot — WOA (Windows on ARM) three-boot **ready on the boot-chain side** (the Windows system itself is still to be introduced; see `docs/设计决策记录.md`)
 - ✅ U-Boot patches 0003–0005 ported from upstream: console rotation (landscape boot menu), volume-key fix (PMIC pull-up + release flag), neutral SMBIOS model
-- ✅ ESP: ships both panel DTB + 4 loader entries (csot/boe × normal/debug), so flashing the wrong panel can still boot via the menu
+- ✅ ESP: ships **4 DTBs + 8 loader entries** (panel csot/boe × fingerprint chip Goodix/FPC × normal/debug), so a wrong panel or fingerprint-chip variant can still boot via the menu. The fingerprint chip is one-of-two per production batch: the base DTB enables Goodix GF3626, the `*-fpc` DTB enables FPC (`xiaomi,elish-fpc-qsee`); the two nodes are mutually exclusive
 - ✅ libgtop arm64 model-name fix active (About page Processor field falls back to lscpu)
 - ✅ initramfs cleanup: dracut output's leftover `/boot` initramfs (~88 MiB) removed from the image
-- ✅ ESP contract check: default entry present + every entry carries `root=PARTLABEL=linux` + `rootfstype=ext4` + matching panel DTB
+- ✅ ESP contract check: default entry present + every entry carries `root=PARTLABEL=linux` + `rootfstype=ext4` + matching variant DTB (panel × fingerprint chip)
 - ✅ mpv HDR config moved to system-wide `/etc/mpv/mpv.conf` (no longer dropped by the `home/` rsync exclude)
 - ✅ Four follow-ups landed (shipped in v20261216, synced from Arch upstream 2026-12-15): HDR tone-map fix (patch 0006, B-197/B-200/B-201 — PCC/GC now actually programmed to hardware, runtime knob `msm.hdr_curve`), camera orientation fix (new patches 0008/0009: rear rotation=0 / front 180, HFLIP/VFLIP hidden), GPU thermal throttling enabled (`CONFIG_DEVFREQ_THERMAL=y`, 85 °C passive trips can now downclock), mesa-turnip opt-in (`--with-turnip`, not in default image)
 - ✅ On-device verified (2026-12-15~16): GNOME desktop, touch / Wi-Fi / Bluetooth / camera / charging / suspend+resume / audio / ambient-light sensor / HDR all working — auto-rotation (accelerometer) still to confirm

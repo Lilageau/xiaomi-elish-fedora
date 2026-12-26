@@ -111,11 +111,14 @@ bash scripts/build-rootfs.sh            # 已下载过可加 --skip-download 跳
 
 # ③ ESP → output/esp/esp-csot.img
 #    --efi 可省略：缺省自动下载 systemd-boot 并提取到 output/efi/BOOTAA64.EFI
+#    --dtb-*-fpc 可选：FPC 指纹芯片变体（不传则镜像内仅含 Goodix 变体的 2 个 DTB）
 bash scripts/build-esp.sh \
   --kernel  output/kernel/Image \
   --initrd  output/initramfs/initramfs-7.3.8.img \
   --dtb-csot output/kernel/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb \
   --dtb-boe  output/kernel/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb \
+  --dtb-csot-fpc output/kernel/dtbs/qcom/sm8250-xiaomi-elish-csot-fpc.dtb \
+  --dtb-boe-fpc  output/kernel/dtbs/qcom/sm8250-xiaomi-elish-boe-fpc.dtb \
   --out-dir output/esp \
   --panel   csot
 ```
@@ -125,7 +128,7 @@ bash scripts/build-esp.sh \
 | 产物 | 目标分区 | 用途 |
 |------|----------|------|
 | `output/uboot/u-boot.img` | `boot_b` | U-Boot（A/B 启动链第一环） |
-| `output/esp/esp-csot.img` / `esp-boe.img` | `esp` | systemd-boot + 内核 + initramfs + DTB（按面板二选一） |
+| `output/esp/esp-csot.img` / `esp-boe.img` | `esp` | systemd-boot + 内核 + initramfs + 4 个 DTB（面板 × 指纹芯片全量放入，引导菜单再选变体） |
 | `output/rootfs/rootfs.img` | `linux` | Fedora ext4 根分区 |
 
 刷写与真机验证见 `docs/安装指南.md`（手动分区教程 + Windows 一键刷机脚本）。
@@ -186,10 +189,10 @@ SRC_REPO=/path/to/xiaomi-mipad5pro-archlinuxarm bash scripts/build-rootfs.sh
 - ✅ 防砖 slot 标记已修复：elish-mark-boot 显式传 slot _b（无参数 qbootctl 会回退 GPT active bit，可能标记到 Android 的 slot）
 - ✅ U-Boot 补丁 0002（systemd-boot 优先）：先试独立路径 `\EFI\systemd\systemd-bootaa64.efi`，Windows bcdboot 覆盖 `\EFI\BOOT\BOOTAA64.EFI` 后 Linux 仍可引导——WOA（Windows on ARM）三启动**引导链侧就绪**（Windows 系统本体待引入，见 `docs/设计决策记录.md`）
 - ✅ 从原项目移植 U-Boot 补丁 0003–0005：控制台旋转（横屏引导菜单）、音量键修复（PMIC 上拉 + release 标志）、SMBIOS 型号中性化
-- ✅ ESP：同时放两个面板 DTB + 4 个引导项（csot/boe × 正常/debug），刷错面板也能在引导菜单选对应项救回
+- ✅ ESP：同时放 **4 个 DTB + 8 个引导项**（面板 csot/boe × 指纹芯片 Goodix/FPC × 常规/debug），刷错面板或指纹芯片变体也能在引导菜单选对应项救回。指纹芯片为量产二选一：基础 DTB 启用 Goodix GF3626、`*-fpc` DTB 启用 FPC（`xiaomi,elish-fpc-qsee`），两节点互斥
 - ✅ libgtop arm64 型号补丁已生效（「关于」页处理器字段回退 lscpu 解析）
 - ✅ initramfs 清理：dracut 输出遗留的 `/boot` initramfs（约 88 MiB）已从镜像移除
-- ✅ ESP 契约校验：default 引导项存在 + 每个引导项均含 `root=PARTLABEL=linux` + `rootfstype=ext4` + 匹配的面板 DTB
+- ✅ ESP 契约校验：default 引导项存在 + 每个引导项均含 `root=PARTLABEL=linux` + `rootfstype=ext4` + 匹配的变体 DTB（面板 × 指纹芯片）
 - ✅ mpv HDR 配置已迁至系统级 `/etc/mpv/mpv.conf`（不再被 `home/` 的 rsync 排除规则丢弃）
 - ✅ 四项跟进已并入（随 v20261216 发布，同步自 Arch 上游 2026-12-15）：HDR tone-map 修复（0006 补丁 B-197/B-200/B-201，PCC/GC 真正写入硬件，`msm.hdr_curve` 运行时开关）、相机方向修复（新增 0008/0009：后摄 rotation=0 / 前摄 180，隐藏 HFLIP/VFLIP）、GPU 温控启用（`CONFIG_DEVFREQ_THERMAL=y`，85°C passive trip 可降频）、mesa-turnip 可选组件（`--with-turnip`，默认镜像不含）
 - ✅ 真机验证通过（2026-12-15~16）：GNOME 桌面、触摸 / Wi-Fi / 蓝牙 / 相机 / 充电 / 睡眠唤醒 / 音频 / 光线传感器 / HDR 均正常——自动旋转（加速度计）待确认
