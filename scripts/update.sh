@@ -2,19 +2,23 @@
 # =============================================================================
 # update.sh — xiaomi-elish Fedora 45 增量更新（设备端一键执行）
 #
-# 把 v20261216 的设备增量更新到 v20261218（内核同为 7.3.8，补丁 9→12）。
-# 除内核三件套外，同步部署 v20261218 的 rootfs/ESP 增量，不碰 /home：
-#   1. 内核模块  → /lib/modules/7.3.8（原位替换，先备份）
-#   2. 内核件    → esp 分区 /vmlinuz /initramfs.img /dtbs（挂载后原位替换，先备份）
+# 把旧版本设备增量更新到 UPDATE_TO（内核版本见 UPDATE-META，同内核补丁级时
+# 版本号不变）。除内核三件套外，同步部署 rootfs/ESP 增量，不碰 /home：
+#   1. 内核模块  → /lib/modules/<KERNEL_TO>（原位替换，先备份）
+#   2. 内核件    → esp 分区 /vmlinuz /initramfs.img /dtbs（4 个 DTB：csot/boe
+#                  × fpc 有无；挂载后原位替换，先备份）
 #   3. dnf 源    → /usr/share/dnf5/repos.d/ 固化 USTC（幂等，已改过则跳过）
-#   4. rootfs 增量（可选，包内含时）：Debug Mode 服务三件套 + libcamera 调优 YAML
-#   5. esp 引导项（可选，包内含时）：4 个 loader entry（常规+debug × 双面板）
+#   4. rootfs 增量（可选，包内含 MANIFEST 时）：elish-* 用户态全量对等
+#      （充电控制/显示色彩/扬声器 DSP/GNSS/相机引擎/QSEE 指纹栈/调优 YAML 等，
+#      含 ladspa 插件与编译件；覆盖前自动备份）
+#   5. esp 引导项（可选，包内含时）：全部 loader entry
+#      （csot/boe × fpc × 常规/debug，共 8 个）
 #   6. 版本标记  → /etc/elish-version（写入 UPDATE_TO，用于防重复执行）
 #
 # 用法（设备上，root）：
-#   adb push xiaomi-elish-fedora45-20261216-to-20261218-update.tar.gz /data/local/tmp/
+#   adb push xiaomi-elish-fedora45-<FROM>-to-<TO>-update.tar.gz /data/local/tmp/
 #   adb shell su -c 'cd /data/local/tmp && tar xf *update.tar.gz && \
-#        ./xiaomi-elish-fedora45-20261216-to-20261218-update/update.sh'
+#        ./xiaomi-elish-fedora45-<FROM>-to-<TO>-update/update.sh'
 #
 # 可选参数：
 #   --force           跳过版本检查（重复执行/修复用）
@@ -95,7 +99,7 @@ mkdir -p "$BACKUP" || die "无法创建备份目录 $BACKUP"
 log "备份目录: $BACKUP"
 
 # --- 1. 内核模块（先装，失败即停——这是最安全的一步） -----------------------
-log "[1/3] 安装内核模块 $KERNEL_TO ..."
+log "[1/4] 安装内核模块 $KERNEL_TO ..."
 tar -I zstd -xf "$PKG_DIR/modules.tar.zst" -C / || die "modules.tar.zst 解压失败"
 [ -d "/lib/modules/$KERNEL_TO" ] || die "解压后 /lib/modules/$KERNEL_TO 不存在"
 depmod -a "$KERNEL_TO" || die "depmod 失败"
@@ -103,9 +107,9 @@ log "模块就绪: $(ls /lib/modules/$KERNEL_TO/kernel | wc -l) 个目录，旧 
 
 # --- 2. esp 分区内核件（挂载 → 备份 → 原位替换） ----------------------------
 if [ "$NO_KERNEL" = 1 ]; then
-    warn "[2/3] 跳过内核件更新（--no-kernel）：记得用 fastboot 刷 esp，否则内核与模块版本不匹配！"
+    warn "[2/4] 跳过内核件更新（--no-kernel）：记得用 fastboot 刷 esp，否则内核与模块版本不匹配！"
 else
-    log "[2/3] 更新 esp 分区内核件 ..."
+    log "[2/4] 更新 esp 分区内核件 ..."
     ESP_DEV=""
     for p in /dev/disk/by-partlabel/esp /dev/disk/by-partlabel/ESP; do
         [ -e "$p" ] && { ESP_DEV="$(readlink -f "$p")"; break; }
@@ -136,16 +140,22 @@ else
     fi
 
     # 备份现有内核件到 rootfs 侧（ESP 空间有限，备份放 /var）
-    mkdir -p "$BACKUP/boot"
-    for f in vmlinuz initramfs.img \
-             dtbs/qcom/sm8250-xiaomi-elish-csot.dtb dtbs/qcom/sm8250-xiaomi-elish-boe.dtb; do
-        [ -f "$MNT/$f" ] && cp -f "$MNT/$f" "$BACKUP/boot/$(basename "$f")" 2>/dev/null
+    mkdir -p "$BACKUP/boot/dtbs/qcom"
+    for f in vmlinuz initramfs.img; do
+        [ -f "$MNT/$f" ] && cp -f "$MNT/$f" "$BACKUP/boot/$f" 2>/dev/null
+    done
+    # DTB 备份：包内有的全部备份（4 个：csot/boe × fpc 有无）
+    for d in "$PKG_DIR"/boot/dtbs/qcom/*.dtb; do
+        [ -f "$d" ] || continue
+        b="$(basename "$d")"
+        [ -f "$MNT/dtbs/qcom/$b" ] && cp -f "$MNT/dtbs/qcom/$b" "$BACKUP/boot/dtbs/qcom/$b" 2>/dev/null
     done
     log "已备份 esp 内核件 → $BACKUP/boot/"
 
     replace_file() { # $1=源 $2=esp 上的目标路径
         local src="$1" dst="$MNT$2" tmp="$MNT$2.new"
         [ -f "$src" ] || die "包内缺少 $src"
+        mkdir -p "$(dirname "$dst")"
         cp -f "$src" "$tmp" || die "写入 $tmp 失败（esp 空间不足？）"
         [ "$(stat -c%s "$tmp")" = "$(stat -c%s "$src")" ] || die "$2 大小校验失败"
         mv -f "$tmp" "$dst" || die "替换 $2 失败"
@@ -154,8 +164,10 @@ else
 
     replace_file "$PKG_DIR/boot/vmlinuz"    "/vmlinuz"
     replace_file "$PKG_DIR/boot/initramfs.img" "/initramfs.img"
-    replace_file "$PKG_DIR/boot/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb" "/dtbs/qcom/sm8250-xiaomi-elish-csot.dtb"
-    replace_file "$PKG_DIR/boot/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb"  "/dtbs/qcom/sm8250-xiaomi-elish-boe.dtb"
+    for d in "$PKG_DIR"/boot/dtbs/qcom/*.dtb; do
+        [ -f "$d" ] || continue
+        replace_file "$d" "/dtbs/qcom/$(basename "$d")"
+    done
 
     # 引导项增量（可选）：包内含 esp-delta/loader/entries/ 时，逐项覆盖/新增。
     # 覆盖前备份旧 entry，新增的 debug entry 由包提供，default 仍指向原 entry。
@@ -180,7 +192,7 @@ else
 fi
 
 # --- 3. dnf 源固化 USTC（幂等） ---------------------------------------------
-log "[3/3] 检查 dnf 源（USTC）..."
+log "[3/4] 检查 dnf 源（USTC）..."
 REPO_DIR=""
 for d in /usr/share/dnf5/repos.d /etc/yum.repos.d; do
     [ -d "$d" ] && { REPO_DIR="$d"; break; }
@@ -225,10 +237,18 @@ if [ -f "$PKG_DIR/rootfs-delta/MANIFEST" ]; then
             [ -z "$link" ] && continue
             case "$link" in \#*) continue ;; esac
             mkdir -p "$(dirname "/$link")"
+            # 覆盖前备份旧链接
+            [ -e "/$link" ] || [ -L "/$link" ] && {
+                mkdir -p "$BACKUP/rootfs-delta/$(dirname "$link")"
+                cp -a "/$link" "$BACKUP/rootfs-delta/$link" 2>/dev/null
+            }
             ln -sfn "$target" "/$link" || die "创建软链 $link 失败"
             log "  $link → $target"
         done < "$PKG_DIR/rootfs-delta/SYMLINKS"
     fi
+    # 让 systemd 识别新单元（user 单元下次登录生效）
+    command -v systemctl >/dev/null && systemctl daemon-reload 2>/dev/null \
+        && log "  systemd daemon-reload 完成（user 单元下次图形会话生效）"
 else
     log "[4/4] 包内无 rootfs-delta/MANIFEST，跳过普通文件部署"
 fi
@@ -243,7 +263,7 @@ fi
 echo
 log "========== 更新完成 =========="
 log "内核模块 : $KERNEL_TO 已安装（旧 $KERNEL_FROM 保留）"
-log "内核件   : $([ "$NO_KERNEL" = 1 ] && echo '未更新（--no-kernel）' || echo '已替换为 7.3.8')"
+log "内核件   : $([ "$NO_KERNEL" = 1 ] && echo '未更新（--no-kernel）' || echo "已替换为 $KERNEL_TO")"
 log "dnf 源   : USTC"
 log "版本标记 : $UPDATE_TO（$VERSION_FILE）"
 log "备份位置 : $BACKUP"

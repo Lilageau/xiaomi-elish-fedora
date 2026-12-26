@@ -11,14 +11,14 @@
 | 文件 | 作用 |
 |------|------|
 | `update.sh` | 设备端一键更新脚本（root 运行） |
-| `boot/` | 新内核件：`vmlinuz` + `initramfs.img` + 双面板 DTB（写入 esp 分区） |
+| `boot/` | 新内核件：`vmlinuz` + `initramfs.img` + 4 个 DTB（csot/boe × fpc 有无） |
 | `modules.tar.zst` | 内核模块 @@KTO@@（解压到 `/lib/modules/`） |
 | `rootfs-delta/dnf5-repos/` | dnf 源 USTC 配置（已换过源则自动跳过） |
-| `rootfs-delta/files/` + `MANIFEST`/`SYMLINKS` | P2 Debug Mode 服务三件套 + P3 相机调优 YAML（覆盖前自动备份） |
-| `esp-delta/loader/entries/` | 4 个引导项（csot/boe × 常规/debug，覆盖前自动备份） |
+| `rootfs-delta/files/` + `MANIFEST`/`SYMLINKS` | elish-* 用户态全量对等（充电控制/显示色彩/扬声器 DSP/GNSS/相机引擎/QSEE 指纹栈/调优 YAML 等，含 ladspa 插件与编译件；覆盖前自动备份） |
+| `esp-delta/loader/entries/` | 8 个引导项（csot/boe × fpc × 常规/debug，覆盖前自动备份） |
 | `SHA256SUMS` | 包内文件校验（脚本自动执行） |
 
-更新内容：内核模块、esp 内核件、dnf 源、Debug Mode 服务、相机调优 YAML、引导项。
+更新内容：内核模块、esp 内核件（含 4 DTB）、dnf 源、elish-* 用户态（充电/显示/音频/GNSS/相机/指纹）、引导项。
 旧模块保留、所有被覆盖文件自动备份，可回滚。
 
 ## 前置条件
@@ -43,7 +43,8 @@ adb shell su -c reboot
 ```
 
 重启后 `/etc/elish-version` 应为 **@@TO@@**（本次内核版本不变，`uname -r` 仍为 @@KTO@@）。
-新驱动、Debug Mode 服务与相机调优随更新自动生效。
+新驱动、用户态服务（充电控制/显示色彩/扬声器 DSP/GNSS/相机/指纹）随更新自动生效；
+user 级服务在下次图形登录会话生效。
 
 ## 备选：PC 端刷 esp + 本包只装模块
 
@@ -51,7 +52,7 @@ adb shell su -c reboot
 
 1. 从主发布包解出 `esp-<面板>.img`，`adb reboot bootloader` 后
    `fastboot flash esp esp-<面板>.img`（面板选择见安装指南）
-2. 设备上执行 `./update.sh --no-kernel`（只装模块 + 换源）
+2. 设备上执行 `./update.sh --no-kernel`（只装模块 + 换源 + 用户态增量）
 3. 重启
 
 ## 回滚
