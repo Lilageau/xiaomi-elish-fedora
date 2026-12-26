@@ -83,7 +83,16 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
 
 Native 7-Zip volume (single volume, under GitHub's 2 GiB single-file limit):
 
-v20261218 (current, Linux 7.3.8 + P0–P3 fixes):
+v20261226 (current, Linux 7.3.8 + full upstream sync):
+
+| Asset | Size | sha256 |
+|-------|------|--------|
+| `xiaomi-elish-fedora45-20261226.7z.001` | 1.92 GiB | `cb31ce966b8cc54380588255a4fee63a8bb8f48ec112e5c4d887fb39dc070dd8` |
+| `xiaomi-elish-fedora45-20261226.7z.sha256` | — | volume checksum manifest |
+| `xiaomi-elish-fedora45-20261218-to-20261226-update.tar.gz` | 111 MiB | `88a4c0e04d485a4a9af3da5e53fc7ed36180f83bd628c96c8545ccbff74dd8eb` |
+| `xiaomi-elish-fedora45-20261218-to-20261226-update.tar.gz.sha256` | — | checksum manifest |
+
+v20261218 (Linux 7.3.8 + P0–P3 fixes):
 
 | Asset | Size | sha256 |
 |-------|------|--------|
@@ -116,13 +125,13 @@ v20261215 (first public release, Linux 7.2.0):
 > installed packages. See the README inside the package.
 
 ```sh
-sha256sum -c xiaomi-elish-fedora45-20261218.7z.sha256   # 1. verify volume
-7z x xiaomi-elish-fedora45-20261218.7z.001              # 2. extract
-cd xiaomi-elish-fedora45-20261218
+sha256sum -c xiaomi-elish-fedora45-20261226.7z.sha256   # 1. verify volume
+7z x xiaomi-elish-fedora45-20261226.7z.001              # 2. extract
+cd xiaomi-elish-fedora45-20261226
 sha256sum -c SHA256SUMS                                  # 3. verify all files
 ```
 
-> Windows: right-click `xiaomi-elish-fedora45-20261216.7z.001` → 7-Zip → "Extract Here".
+> Windows: right-click `xiaomi-elish-fedora45-20261226.7z.001` → 7-Zip → "Extract Here".
 
 ## Install
 
@@ -159,4 +168,4 @@ Rebuildable on any Linux machine — see `README.md` and the `build-*.sh` script
 - 内核：Linux 7.3.8（elish-7.3.8 源码 + 34 设备补丁 + ext4 内置 + 蓝牙 + EFI stub，btrfs 保留内置，f2fs 已移除）
 - 双启动：slot A = Android 兜底，slot B = Linux，启动失败自动回退
 
-压缩包为 7-Zip 单卷（1.94 GiB），解压 `.001` 即可。首个公开发布版本 v20261215（Linux 7.2.0）的镜像包 `xiaomi-elish-fedora45-20261215.7z.001`（1.88 GiB，sha256 `ee0d9a44…c97e6`）在对应 Release 页归档。另有**增量更新包** `xiaomi-elish-fedora45-20261215-to-20261216-update.tar.gz`（112.6 MiB，独立资产、不在 7z 镜像包内）：给 v20261215（7.2.0）设备增量升到 7.3.8——推送到设备后 root 运行 `update.sh`，自动装模块 + 挂载 esp 换内核件（先备份）+ USTC 换源，**不重刷 rootfs、/home 与已装软件保留**。安装三步：分区（Recovery 里用 `tools/parted` 从 userdata 切出 esp + linux）→ 刷机（Windows 双击 `scripts/flash.bat`）→ 启动（`fastboot set_active b` 进 Linux）。完整教程见 `docs/安装指南.md`。许可证：**GPL-2.0**。
+压缩包为 7-Zip 单卷（1.92 GiB，sha256 `cb31ce96…0dd8`），解压 `.001` 即可。首个公开发布版本 v20261215（Linux 7.2.0）的镜像包 `xiaomi-elish-fedora45-20261215.7z.001`（1.88 GiB，sha256 `ee0d9a44…c97e6`）在对应 Release 页归档。另有**增量更新包** `xiaomi-elish-fedora45-20261218-to-20261226-update.tar.gz`（111 MiB，独立资产、不在 7z 镜像包内）：给 v20261218 设备增量升到 v20261226——推送到设备后 root 运行 `update.sh`，自动装模块 + 挂载 esp 换内核件（先备份）+ USTC 换源 + 用户态全量对等与全部 8 个引导项，**不重刷 rootfs、/home 与已装软件保留**。安装三步：分区（Recovery 里用 `tools/parted` 从 userdata 切出 esp + linux）→ 刷机（Windows 双击 `scripts/flash.bat`）→ 启动（`fastboot set_active b` 进 Linux）。完整教程见 `docs/安装指南.md`。许可证：**GPL-2.0**。
