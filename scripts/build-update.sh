@@ -57,6 +57,17 @@ done
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 log()  { printf '[update-pkg] %s\n' "$*"; }
 
+# ELF 架构断言：编译件必须是 aarch64。20261227 曾因宿主 gcc（x86-64）补编
+# ladspa 插件流入包内，设备侧 dlopen 失败；此处读 ELF 头 e_machine 强制校验
+# （AArch64=0x00B7，小端 b700），非 ELF 文件跳过。
+assert_aarch64() { # $1=文件路径 $2=显示名（可省）
+    local _name="${2:-$1}" _magic _mach
+    _magic=$(od -An -tx1 -N4 "$1" | tr -d ' \n')
+    [ "$_magic" = "7f454c46" ] || return 0
+    _mach=$(od -An -tx1 -j18 -N2 "$1" | tr -d ' \n')
+    [ "$_mach" = "b700" ] || die "$_name 非 aarch64 ELF（e_machine=$_mach）——疑似宿主编译污染，拒绝入包"
+}
+
 FROM_D=${FROM#v}; TO_D=${TO#v}
 PKG="xiaomi-elish-fedora45-${FROM_D}-to-${TO_D}-update"
 OUT="${OUT:-$REPO/output/update}"
@@ -153,6 +164,7 @@ log "  rootfs 增量 A: vendor/rootfs $_n_reg 个文件 + $_n_lnk 个软链"
 
 # B. 构建树编译件（LADSPA DSP、GNSS 守护、相机引擎、QSEE 指纹栈）
 add_built() { # $1=构建树相对路径 $2=mode
+    assert_aarch64 "$TREE/$1" "$1"
     add_rfile "$TREE/$1" "$1" "$2"
     log "  rootfs 增量 B: $1"
 }
@@ -175,6 +187,13 @@ add_rfile "$REPO/vendor/rpm/elish-libcamera-tuning/ov8856.yaml" \
 [ -s "$STAGE/rootfs-delta/MANIFEST" ] || rm -f "$STAGE/rootfs-delta/MANIFEST"
 [ -s "$STAGE/rootfs-delta/SYMLINKS" ] || rm -f "$STAGE/rootfs-delta/SYMLINKS"
 log "  rootfs 增量合计: $(wc -l < "$STAGE/rootfs-delta/MANIFEST") 文件 + $(wc -l < "$STAGE/rootfs-delta/SYMLINKS") 软链"
+
+# 最终架构清点：暂存区 rootfs-delta 内全部 ELF 必须是 aarch64（含 A 路
+# vendor 取件，兜底任何来源的宿主编译污染）
+while IFS= read -r -d '' _f; do
+    assert_aarch64 "$_f" "${_f#"$RFILES"/}"
+done < <(find "$RFILES" -type f -print0)
+log "  架构清点: rootfs-delta 全部 ELF 均为 aarch64"
 
 # ---- esp 引导项增量：从 esp 镜像提取全部 loader entry ----
 if [ -n "$ESP_IMG" ]; then
