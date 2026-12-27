@@ -113,6 +113,42 @@ cleanup_loop() {
 }
 trap cleanup_loop EXIT
 
+# 启动自愈：上次构建被 SIGKILL（如沙箱休眠回收）时 trap 不会执行，会留下
+# 残留挂载 + 孤儿 rsync（仍占用挂载点、阻塞下次 mount 报 File exists）。
+# 此处先杀占用 WORK 挂载点的进程、卸载残留挂载、解绑本镜像的 loop，保证幂等重启。
+heal_stale_state() {
+    set +e
+    # 杀掉 cwd/打开文件位于本构建挂载点的孤儿进程（典型是上次的 rsync）
+    for d in "$WORK/root-sub" "$WORK/mnt" "$WORK/var" "$TREE"; do
+        [ -d "$d" ] || continue
+        for pid in $(fuser "$d" 2>/dev/null); do
+            [ "$pid" = "$$" ] && continue
+            cmd=$(ps -p "$pid" -o comm= 2>/dev/null)
+            case "$cmd" in
+                rsync|chroot|dnf*|rpm*|gcc*|cc1*|make*|dracut*|qemu-aarch64*|systemd-nspawn)
+                    log "清理孤儿进程: $cmd (pid $pid)"
+                    kill "$pid" 2>/dev/null
+                    ;;
+            esac
+        done
+    done
+    sleep 0.5
+    for d in "$WORK/root-sub" "$WORK/mnt" "$WORK/var" "$TREE"; do
+        [ -d "$d" ] || continue
+        for pid in $(fuser "$d" 2>/dev/null); do
+            [ "$pid" = "$$" ] && continue
+            kill -9 "$pid" 2>/dev/null
+        done
+    done
+    cleanup_loop
+    # 解绑指向本 Fedora raw 的所有残留 loop（上次的 LOOP 变量已丢失）
+    for lp in $(losetup -j "$FEDORA_RAW" 2>/dev/null | cut -d: -f1); do
+        losetup -d "$lp" 2>/dev/null
+    done
+    set -e
+}
+heal_stale_state
+
 LOOP=$(losetup -f --show -P "$FEDORA_RAW")
 log "loop 设备: $LOOP"
 # 等内核识别分区
