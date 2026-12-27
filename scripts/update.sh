@@ -267,6 +267,8 @@ log "内核件   : $([ "$NO_KERNEL" = 1 ] && echo '未更新（--no-kernel）' |
 log "dnf 源   : USTC"
 log "版本标记 : $UPDATE_TO（$VERSION_FILE）"
 log "备份位置 : $BACKUP"
+log "音频 DSP  : ladspa 插件重启后由 wireplumber 自动加载；如暂不重启，"
+log "           在图形会话执行: systemctl --user restart wireplumber"
 echo
 log "现在重启生效: reboot"
 echo

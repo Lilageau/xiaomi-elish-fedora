@@ -917,6 +917,20 @@ libcam_unreadable=$(find "$TREE/usr/share/libcamera" \
 log "libcamera 调优 YAML 校验通过（存在 + other-read/traverse）"
 
 # ---------------------------------------------------------------------------
+# 5e. 清理构建残留（不进发布镜像）
+#     /root/build             libssc / iio-sensor-proxy / hexagonrpc / qbootctl /
+#                             qsee-supplicant / elish-libcamera-tuning 源码树（约 25M）
+#     /root/stage-hexagonrpcd meson DESTDIR 暂存
+#     /root/rpmbuild          elish-libcamera-tuning 的 rpm 构建树
+#     /root/.cache            构建期工具缓存
+#     源码 tarball 缓存在 host 的 .build/dl 与 .build/src，不随镜像发布；
+#     下次构建 TREE 整树重建后从缓存 tarball 重新解包，清理不影响复用。
+# ---------------------------------------------------------------------------
+log "清理构建残留（/root/build /root/stage-hexagonrpcd /root/rpmbuild /root/.cache）..."
+rm -rf "$TREE/root/build" "$TREE/root/stage-hexagonrpcd" "$TREE/root/rpmbuild" "$TREE/root/.cache"
+log "构建残留清理完成，/root 下剩余: $(ls -A "$TREE/root" | tr '\n' ' ')"
+
+# ---------------------------------------------------------------------------
 # 6. 打包 ext4 镜像（mkfs.ext4 + 复制）
 # ---------------------------------------------------------------------------
 ROOTFS_IMG="$OUT_DIR/$ROOTFS_IMG_NAME"

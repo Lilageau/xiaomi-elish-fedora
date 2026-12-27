@@ -45,6 +45,8 @@ adb shell su -c reboot
 重启后 `/etc/elish-version` 应为 **@@TO@@**（本次内核版本不变，`uname -r` 仍为 @@KTO@@）。
 新驱动、用户态服务（充电控制/显示色彩/扬声器 DSP/GNSS/相机/指纹）随更新自动生效；
 user 级服务在下次图形登录会话生效。
+扬声器 DSP（ladspa 插件）由 wireplumber 加载，重启后自动生效；如暂不重启，
+可在图形会话执行 `systemctl --user restart wireplumber` 立即加载。
 
 ## 备选：PC 端刷 esp + 本包只装模块
 
