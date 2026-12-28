@@ -2,7 +2,7 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
 
 > ✅ Verified on-device (2026-12-15~16): GNOME desktop, touch / Wi-Fi / Bluetooth / camera / charging / suspend-resume / audio / ambient-light sensor / HDR all working. Auto-rotation (accelerometer) still to confirm.
 >
-> ⚠️ **v20261218 / v20261226**: rebuilt and checksum-verified **without on-device testing** — the P0–P3 fixes (camera flash / fastrpc CMA / Debug Mode) and the 20261226 upstream sync (charging / fingerprint / GNSS / HDR / userland) still need real-hardware confirmation. See `docs/改造补丁清单.md` (appendix: on-device verification to-do).
+> ⚠️ **v20261218 / v20261226 / v20261227**: rebuilt and checksum-verified **without on-device testing** — the P0–P3 fixes (camera flash / fastrpc CMA / Debug Mode) and the 20261226 upstream sync (charging / fingerprint / GNSS / HDR / userland) still need real-hardware confirmation. See `docs/改造补丁清单.md` (appendix: on-device verification to-do).
 
 ## Highlights
 
@@ -11,7 +11,14 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
 - Root filesystem: ext4 (migrated from btrfs, first-boot auto-grow)
 - Dual-boot: slot A = Android fallback, slot B = Linux; auto rollback on boot failure
 
-## What's new in 20261226 (Linux 7.3.8, full upstream sync — current)
+## What's new in 20261227 (Linux 7.3.8, hotfix rebuild — current)
+
+- **LADSPA speaker plugins fixed**: the 20261226 build accidentally shipped `elish-speaker-dsp.so` / `elish-speaker-compressor.so` compiled for **x86-64** (host-compiler slip), so wireplumber on the aarch64 device could never load them. Both are now cross-compiled for aarch64, and `build-update.sh` asserts `e_machine == EM_AARCH64` for every ELF file entering the package so this cannot recur.
+- **`elish-bt-le-latency.service` fixed**: `ExecStart` pointed at `/usr/lib/elish/` while the binary installs to `/usr/local/bin/`, so the unit always failed with 203/EXEC after the 20261226 incremental update.
+- **`rootfs.img` purged of build residue** (~27 MiB: `/root/build`, `/root/stage-hexagonrpcd`, `/root/rpmbuild` no longer leak into the image); the update script now reminds you to reload wireplumber (or reboot) so the speaker DSP actually picks up.
+- **Incremental update** (`xiaomi-elish-fedora45-20261218-to-20261227-update.tar.gz`, 110 MiB): same scope as the 20261226 package (kernel files + modules + dnf repos + full userland parity incl. compiled artifacts + all 8 ESP loader entries), with the fixes above. Brings a v20261218 device to full v20261227 parity without a rootfs reflash. **Supersedes** the 20261218-to-20261226 package (which contained the x86-64 LADSPA bug).
+
+## What's new in 20261226 (Linux 7.3.8, full upstream sync)
 
 - **Kernel patches 12 → 34**, fragments 7 → 12: charging safety/control (0013–0016/0034), CS35L41 audio (0017–0021), fingerprint stack (0022–0025), Airoha GNSS (0026/0027), display HDR/CTM/60Hz (0028–0030/0033), camera VCM (0031/0032); 0001/0005/0007 refreshed (right_slot 2→1).
 - **4 DTBs + 8 loader entries**: panel (csot/boe) × fingerprint chip (Goodix GF3626 / FPC) × mode (normal/debug). The fingerprint chip is **one-of-two per production unit** (mutually exclusive): the base DTB enables Goodix, the `*-fpc` DTB enables FPC (`xiaomi,elish-fpc-qsee`) and disables Goodix — the file naming "fpc" does *not* mean "with/without fingerprint".
@@ -83,7 +90,16 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
 
 Native 7-Zip volume (single volume, under GitHub's 2 GiB single-file limit):
 
-v20261226 (current, Linux 7.3.8 + full upstream sync):
+v20261227 (current, Linux 7.3.8 + hotfix rebuild):
+
+| Asset | Size | sha256 |
+|-------|------|--------|
+| `xiaomi-elish-fedora45-20261227.7z.001` | 1.90 GiB | `2d9554b2146d49108520fcfc5981b5a1122789a07cc30d78f47ca1cb08ab0cf6` |
+| `xiaomi-elish-fedora45-20261227.7z.sha256` | — | volume checksum manifest |
+| `xiaomi-elish-fedora45-20261218-to-20261227-update.tar.gz` | 110 MiB | `1d205832e699f1d1f7eb094d453223f88e6b2ee3d294da6eabf985d4572e0d81` |
+| `xiaomi-elish-fedora45-20261218-to-20261227-update.tar.gz.sha256` | — | checksum manifest |
+
+v20261226 (Linux 7.3.8 + full upstream sync):
 
 | Asset | Size | sha256 |
 |-------|------|--------|

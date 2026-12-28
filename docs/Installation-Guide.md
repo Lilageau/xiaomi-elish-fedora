@@ -244,9 +244,9 @@ restores `dtbo_b`.
 | Artifact | Target partition | Size | sha256 |
 |----------|------------------|------|--------|
 | `images/u-boot.img` | `boot_b` | 679,936 | `20a8e550d64ffca67e2234f9c18e0bd70ea6296b0f62c544cbe7b0d8fccf38a0` |
-| `images/esp-csot.img` | `esp` | 402,653,184 | `d0a1f2c9129d7649808d68df5877051f1470273fd6dab89dad592fd1b12f1a5d` |
-| `images/esp-boe.img` | `esp` | 402,653,184 | `9bed39793f95676ed1b838dc71eb3948cedb1834c0d0de61594bb070ff426943` |
-| `images/rootfs.img` | `linux` | 9,338,617,856 | `c0df1d101d2f8b751d1af9a2a54f2c194a4ea195c0ac3b65defa3a8765931bc0` |
+| `images/esp-csot.img` | `esp` | 402,653,184 | `5f50e23de0e3de68658b976bedcb715dc16566c84e30c7f022d910957d4b72ca` |
+| `images/esp-boe.img` | `esp` | 402,653,184 | `39e58598cbcc2deaf1732071868071501daec07bbfc8ab7e31c97129d8515ffb` |
+| `images/rootfs.img` | `linux` | 9,304,014,848 | `01bb51ad6728262a2f9f331478d22453d7750964cd0fb1c83872498c3056645b` |
 
 > `flash.bat` has these values baked in for auto-verification; you can also verify manually:
 > `certutil -hashfile <file> SHA256` (Windows) or `sha256sum <file>` (Linux).
