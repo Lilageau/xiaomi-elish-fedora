@@ -774,7 +774,7 @@ systemd-sysusers 2>/dev/null || true
 
 # --- 启用设备服务（对齐原项目 apply_systemd；直接建 symlink，不依赖 chroot 内 systemctl）---
 # 预置 symlink（multi-user.target.wants / timers.target.wants）已随 vendor/rootfs 复制，
-# 覆盖 elish-bt-mac / elish-bt-autoconnect / elish-fastcharge / elish-powerprofiles /
+# 覆盖 elish-bt-mac / elish-bt-autoconnect / elish-powerprofiles /
 # wlp-mac / elish-flatpak-setup.timer；这里补齐需要手动 enable 的服务。
 UNIT=/etc/systemd/system
 mkdir -p "$UNIT/multi-user.target.wants" "$UNIT/sysinit.target.wants"
@@ -812,6 +812,12 @@ for u in systemd-networkd.service systemd-networkd.socket \
 done
 # 撤销原项目 f2fs 时代的 fstrim.timer mask：ext4 需要定期 discard 维持 UFS 写入性能
 rm -f "$UNIT/fstrim.timer"
+
+# tuned-ppd 是 PPD→tuned 翻译层，与自研 elish-powerprofiles 抢 net.hadess.PowerProfiles
+# D-Bus 名，注册失败后 systemd 等到超时（开机拖 45s）。本机电源三档由 elish-powerprofiles
+# 直接提供，mask 翻译层并撤销 graphical.target 的自启（vendor/rootfs 预置 mask 软链兜底）。
+ln -sfn /dev/null "$UNIT/tuned-ppd.service"
+rm -f "$UNIT/graphical.target.wants/tuned-ppd.service"
 
 # --- 编译桌面缓存（gschemas + dconf，对齐原项目 compile_desktop_caches）---
 #     注入的 elish-* 服务带 gschema override 与 dconf 配置，须在 chroot 内编译生效

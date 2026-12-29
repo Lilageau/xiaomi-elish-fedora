@@ -246,7 +246,20 @@ if [ -f "$PKG_DIR/rootfs-delta/MANIFEST" ]; then
             log "  $link → $target"
         done < "$PKG_DIR/rootfs-delta/SYMLINKS"
     fi
-    # 让 systemd 识别新单元（user 单元下次登录生效）
+    # 废弃路径清理（REMOVED 每行一个根相对路径；幂等，删除前备份可回滚）
+    if [ -f "$PKG_DIR/rootfs-delta/REMOVED" ]; then
+        while IFS= read -r rel; do
+            [ -z "$rel" ] && continue
+            case "$rel" in \#*) continue ;; esac
+            if [ -e "/$rel" ] || [ -L "/$rel" ]; then
+                mkdir -p "$BACKUP/rootfs-delta/$(dirname "$rel")"
+                cp -a "/$rel" "$BACKUP/rootfs-delta/$rel" 2>/dev/null
+                rm -f "/$rel" || { warn "  清理 $rel 失败"; continue; }
+                log "  $rel → 已清理"
+            fi
+        done < "$PKG_DIR/rootfs-delta/REMOVED"
+    fi
+    # 让 systemd 识别单元增删（user 单元下次登录生效）
     command -v systemctl >/dev/null && systemctl daemon-reload 2>/dev/null \
         && log "  systemd daemon-reload 完成（user 单元下次图形会话生效）"
 else

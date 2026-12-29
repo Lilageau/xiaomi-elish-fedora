@@ -17,6 +17,7 @@ Flashes the Xiaomi Pad 5 Pro (`elish`, Snapdragon 870) into **Fedora 45 Workstat
 - **`elish-bt-le-latency.service` fixed**: `ExecStart` pointed at `/usr/lib/elish/` while the binary installs to `/usr/local/bin/`, so the unit always failed with 203/EXEC after the 20261226 incremental update.
 - **`rootfs.img` purged of build residue** (~27 MiB: `/root/build`, `/root/stage-hexagonrpcd`, `/root/rpmbuild` no longer leak into the image); the update script now reminds you to reload wireplumber (or reboot) so the speaker DSP actually picks up.
 - **Incremental update** (`xiaomi-elish-fedora45-20261218-to-20261227-update.tar.gz`, 110 MiB): same scope as the 20261226 package (kernel files + modules + dnf repos + full userland parity incl. compiled artifacts + all 8 ESP loader entries), with the fixes above. Brings a v20261218 device to full v20261227 parity without a rootfs reflash. **Supersedes** the 20261218-to-20261226 package (which contained the x86-64 LADSPA bug).
+- **2026-12-29 revision (service cleanup, repackaged incremental)**: retired the obsolete `elish-fastcharge` supervisor (bq2597x-era; the SC8551 kernel driver no longer exposes the `registers` debug file it needed, so it spun in a 5 s restart loop) and masked `tuned-ppd` (it contested the `net.hadess.PowerProfiles` D-Bus name owned by our `elish-powerprofiles`, stalling boot ~45 s). The update package now ships a `rootfs-delta/REMOVED` list that purges these from upgraded devices (backed up first), and `update.sh` applies it after deployment. Power-profile switching keeps working via `elish-powerprofiles`.
 
 ## What's new in 20261226 (Linux 7.3.8, full upstream sync)
 
@@ -96,7 +97,7 @@ v20261227 (current, Linux 7.3.8 + hotfix rebuild):
 |-------|------|--------|
 | `xiaomi-elish-fedora45-20261227.7z.001` | 1.90 GiB | `2d9554b2146d49108520fcfc5981b5a1122789a07cc30d78f47ca1cb08ab0cf6` |
 | `xiaomi-elish-fedora45-20261227.7z.sha256` | — | volume checksum manifest |
-| `xiaomi-elish-fedora45-20261218-to-20261227-update.tar.gz` | 110 MiB | `1d205832e699f1d1f7eb094d453223f88e6b2ee3d294da6eabf985d4572e0d81` |
+| `xiaomi-elish-fedora45-20261218-to-20261227-update.tar.gz` | 110 MiB | `1dc0fd7f1174c581882e6ddb6187c0137aee92a47860b68ea69674e746a8e926` |
 | `xiaomi-elish-fedora45-20261218-to-20261227-update.tar.gz.sha256` | — | checksum manifest |
 
 v20261226 (Linux 7.3.8 + full upstream sync):

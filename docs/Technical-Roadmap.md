@@ -174,7 +174,7 @@ Port upstream configs/rootfs's elish-* scripts and services to Fedora (static as
 | Sensors/rotation | hexagonrpcd + elish-qcom-rootfs + libssc + iio-sensor-proxy + GNOME extension |
 | Audio | UCM + modprobe.d/50-snd-soc-sm8250.conf + wireplumber mic format |
 | Camera/HDR | elish-cam-raw + elish-hdr + dmaheap tmpfiles |
-| Fast charge/power | elish-fastcharge + elish-powerprofiles |
+| Fast charge/power | kernel sc8551-cp-manager + elish-charge-control + elish-powerprofiles (elish-fastcharge retired 2026-12-29) |
 | Logs/memory | log2ram + zram-generator |
 | Desktop details | dconf + gschema override |
 

@@ -117,11 +117,13 @@ install -m644 "$REPOS_TREE/fedora.repo"          "$STAGE/rootfs-delta/dnf5-repos
 install -m644 "$REPOS_TREE/fedora-updates.repo"  "$STAGE/rootfs-delta/dnf5-repos/"
 
 # ---- rootfs 增量：全量对等取件 ----
-# MANIFEST 每行 "<相对根路径>\t<mode>"；SYMLINKS 每行 "<链接路径>\t<目标>"。
+# MANIFEST 每行 "<相对根路径>\t<mode>"；SYMLINKS 每行 "<链接路径>\t<目标>"；
+# REMOVED 每行 "<相对根路径>"（废弃路径，update.sh 部署后删除存量残留）。
 # 取件两路：
 #   A. vendor/rootfs 全量运行时文件（与 build-rootfs.sh 4d 段同一套排除项，
 #      另排除 usr/src/ 源码——设备侧不需要）；符号链接写入 SYMLINKS。
 #   B. 构建树内编译件（elish-userland 四件 + qsee-supplicant 两件+两 unit）。
+# REMOVED 源自 vendor/removed-files.list（注释行自动忽略）。
 # 覆盖前 update.sh 自动备份，可回滚；重复执行幂等。
 RFILES="$STAGE/rootfs-delta/files"
 : > "$STAGE/rootfs-delta/MANIFEST"
@@ -186,7 +188,16 @@ add_rfile "$REPO/vendor/rpm/elish-libcamera-tuning/ov8856.yaml" \
 # 若没有任何普通文件则删掉空 MANIFEST，避免 update.sh 进入空部署分支
 [ -s "$STAGE/rootfs-delta/MANIFEST" ] || rm -f "$STAGE/rootfs-delta/MANIFEST"
 [ -s "$STAGE/rootfs-delta/SYMLINKS" ] || rm -f "$STAGE/rootfs-delta/SYMLINKS"
-log "  rootfs 增量合计: $(wc -l < "$STAGE/rootfs-delta/MANIFEST") 文件 + $(wc -l < "$STAGE/rootfs-delta/SYMLINKS") 软链"
+
+# C. 废弃路径清单 → REMOVED（只保留非注释行；不存在则不生成）
+REMOVED_SRC="$REPO/vendor/removed-files.list"
+if [ -f "$REMOVED_SRC" ]; then
+    grep -v '^[[:space:]]*#' "$REMOVED_SRC" | grep -v '^[[:space:]]*$' \
+        > "$STAGE/rootfs-delta/REMOVED" || true
+    [ -s "$STAGE/rootfs-delta/REMOVED" ] || rm -f "$STAGE/rootfs-delta/REMOVED"
+fi
+
+log "  rootfs 增量合计: $(wc -l < "$STAGE/rootfs-delta/MANIFEST") 文件 + $(wc -l < "$STAGE/rootfs-delta/SYMLINKS") 软链 + $([ -f "$STAGE/rootfs-delta/REMOVED" ] && wc -l < "$STAGE/rootfs-delta/REMOVED" || echo 0) 待清理"
 
 # 最终架构清点：暂存区 rootfs-delta 内全部 ELF 必须是 aarch64（含 A 路
 # vendor 取件，兜底任何来源的宿主编译污染）

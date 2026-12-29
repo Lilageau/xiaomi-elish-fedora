@@ -1,0 +1,15 @@
+# 已废弃/冗余路径清单（相对系统根路径，每行一条）
+# build-update.sh 打包时写入 rootfs-delta/REMOVED；
+# update.sh 部署完 MANIFEST/SYMLINKS 后按清单删除存量设备上的残留（幂等，
+# 删除前备份到 $BACKUP/rootfs-delta/）。勿与 MANIFEST/SYMLINKS 中的路径重复。
+#
+# 20261229：elish-fastcharge 为旧 bq2597x 充电泵守护，SC8551 内核驱动体系下
+# 已由 sc8551-cp-manager + elish-charge-control 接管，脚本依赖的 registers
+# 调试文件不再存在，服务空转（Restart=always 每 5 秒重启），故整组废弃。
+etc/systemd/system/elish-fastcharge.service
+etc/systemd/system/multi-user.target.wants/elish-fastcharge.service
+usr/local/bin/elish-fastcharge
+# 20261229：tuned-ppd（PPD→tuned 翻译层）与自研 elish-powerprofiles 抢
+# net.hadess.PowerProfiles D-Bus 名导致开机拖 45s；已 mask 单元（SYMLINKS
+# 拉回 /dev/null），此处清掉 graphical.target 的旧自启软链。
+etc/systemd/system/graphical.target.wants/tuned-ppd.service
