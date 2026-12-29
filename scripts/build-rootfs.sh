@@ -309,6 +309,19 @@ rsync -a \
     "$SRC_CFG/" "$TREE/"
 log "设备服务复制完成"
 
+# 屏幕色彩配置（上游 elish-display-color 包 package() 等价步骤）：
+# 确定性生成 10 个原厂 ICC（boe/csot × original-srgb/vivid/p3/warm/cold）
+# + 5 个 .cube LUT（eyecare low/medium/high、paper color/bw）到
+# /usr/share/color/icc/elish。vendor/rootfs 已预置产物，此处幂等再生成
+# 并 --verify 校验，防止产物缺失时静默出坏包。
+log "生成屏幕色彩配置（ICC + LUT）"
+COLOR_GEN="$TREE/usr/local/lib/elish-display-color/generate-icc.py"
+[ -f "$COLOR_GEN" ] || die "缺少色彩配置生成脚本: $COLOR_GEN"
+python3 "$COLOR_GEN" --out "$TREE/usr/share/color/icc/elish" --with-luts --verify \
+    || die "色彩配置生成/校验失败"
+chmod 0644 "$TREE/usr/share/color/icc/elish/"*
+log "色彩配置就位: $(find "$TREE/usr/share/color/icc/elish" -type f | wc -l) 个（10 ICC + 5 cube）"
+
 # ---------------------------------------------------------------------------
 # 4e. 准备本地包源码（libssc / iio-sensor-proxy / hexagonrpcd / qbootctl）
 #     传感器/自动旋转依赖 + A/B 防砖工具，Fedora 官方源无对应包（或需打
